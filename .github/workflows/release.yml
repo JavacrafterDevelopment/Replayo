@@ -1,0 +1,210 @@
+name: Release & Package Windows Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release update channel"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Windows x64 (Portable Zip + MSI + Updater)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Rust cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-x64-msvc
+
+      - name: Resolve release version, tag, and channel
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $cargoLine) { throw "Missing version in Cargo.toml" }
+          $cargoVersion = $cargoLine.Matches[0].Groups[1].Value
+
+          if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+              $version = $tag.TrimStart('v')
+          } else {
+              $version = $cargoVersion
+              $tag = "v$version"
+          }
+
+          $channel = "${{ inputs.channel }}"
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+              if ($version -match '-') { $channel = "beta" } else { $channel = "stable" }
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release: version=$version tag=$tag channel=$channel"
+
+      - name: Run Replayo unit tests
+        run: cargo test -p replayo-core -p replayo-capture -p replayo-updater --locked
+
+      - name: Build Replayo.exe (x86_64-pc-windows-msvc release)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p replayo-app --bin Replayo
+
+      - name: Package Portable Zip + Launcher Manifest
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/package-portable.ps1 `
+            -BinaryPath "target/x86_64-pc-windows-msvc/release/Replayo.exe" `
+            -OutDir "dist" `
+            -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Package Windows x64 MSI Installer
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/package-msi.ps1 `
+            -StageDir "dist/portable-stage" `
+            -OutDir "dist" `
+            -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replayo-windows-x64-v${{ steps.meta.outputs.version }}
+          path: |
+            dist/Replayo-windows-x64.zip
+            dist/Replayo-windows-x64.zip.sha256
+            dist/Replayo-${{ steps.meta.outputs.version }}-x64.msi
+            dist/Replayo-${{ steps.meta.outputs.version }}-x64.msi.sha256
+
+      - name: Ensure release git tag exists
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          if ("${{ github.ref_type }}" -ne "tag") {
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              $exists = git ls-remote --tags origin "refs/tags/$tag"
+              if ([string]::IsNullOrWhiteSpace($exists)) {
+                  git tag $tag ${{ github.sha }}
+                  git push origin "refs/tags/$tag"
+              }
+          }
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $ch = "${{ steps.meta.outputs.channel }}"
+          $zip = "dist/Replayo-windows-x64.zip"
+          $zipSha = "dist/Replayo-windows-x64.zip.sha256"
+          $msi = "dist/Replayo-$ver-x64.msi"
+          $msiSha = "dist/Replayo-$ver-x64.msi.sha256"
+
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $relExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($relExists) {
+              gh release upload $tag $zip $zipSha $msi $msiSha --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+              $argsList = @(
+                  "release", "create", $tag,
+                  $zip, $zipSha, $msi, $msiSha,
+                  "--title", "Replayo v$ver",
+                  "--generate-notes"
+              )
+              if ($ch -eq "beta") {
+                  $argsList += "--prerelease"
+              }
+              & gh @argsList
+              if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
+
+      - name: Publish update.json to updates branch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ch = "${{ steps.meta.outputs.channel }}"
+          $repo = "${{ github.repository }}"
+          $zip = (Resolve-Path "dist/Replayo-windows-x64.zip").Path
+          $msi = (Resolve-Path "dist/Replayo-$ver-x64.msi").Path
+          $pubScript = (Resolve-Path "tools/publish-update.ps1").Path
+          $remoteUrl = "https://x-access-token:${{ github.token }}@github.com/$repo.git"
+
+          $updDir = Join-Path $env:RUNNER_TEMP "replayo-updates-branch"
+          if (Test-Path $updDir) { Remove-Item -Recurse -Force $updDir }
+          $hasUpdates = git ls-remote --heads $remoteUrl updates
+          if (-not [string]::IsNullOrWhiteSpace($hasUpdates)) {
+              git clone --depth 1 $remoteUrl $updDir --branch updates
+              if ($LASTEXITCODE -ne 0) { throw "git clone updates failed" }
+              Push-Location $updDir
+          } else {
+              git init $updDir
+              Push-Location $updDir
+              git remote add origin $remoteUrl
+              git checkout --orphan updates
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          $existing = ""
+          if (Test-Path "update.json") { $existing = (Resolve-Path "update.json").Path }
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File $pubScript `
+            -Version $ver `
+            -Tag $tag `
+            -Repo $repo `
+            -ZipPath $zip `
+            -MsiPath $msi `
+            -Channel $ch `
+            -Notes "Automated Replayo v$ver build (Portable Zip + MSI + separated multi-track FilmCraft editor)." `
+            -OutPath "update.json" `
+            -ExistingUpdateJson $existing
+
+          git add update.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+              git commit -m "Publish update $tag ($ch)"
+              git push origin HEAD:refs/heads/updates
+          }
+          Pop-Location

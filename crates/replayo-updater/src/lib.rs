@@ -1,0 +1,844 @@
+//! Instant self-updater for Replayo following the `JavacrafterDevelopment/Launcher`
+//! release contract (`updates` branch `update.json` resolved via Git Smart HTTP SHA,
+//! `Replayo-windows-x64.zip` + `launcher-manifest.json` SHA-256 verification, atomic
+//! swap with `--updated` relaunch, plus GitHub REST API & MSI fallback).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use replayo_core::settings::{app_data_dir, is_portable_install};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const GITHUB_OWNER: &str = "JavacrafterDevelopment";
+pub const GITHUB_REPO: &str = "Replayo";
+pub const UPDATES_BRANCH: &str = "updates";
+pub const PORTABLE_ZIP_NAME: &str = "Replayo-windows-x64.zip";
+
+const MAX_DOWNLOAD_BYTES: u64 = 300 * 1024 * 1024;
+const USER_AGENT: &str = "Replayo-Updater/0.1";
+
+/// Schema for `update.json` hosted on the `updates` branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateManifest {
+    pub schema: u32,
+    pub channels: HashMap<String, UpdateChannelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateChannelInfo {
+    pub version: String,
+    pub tag: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default)]
+    pub asset_url: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub msi_name: Option<String>,
+    #[serde(default)]
+    pub msi_url: Option<String>,
+    #[serde(default)]
+    pub msi_sha256: Option<String>,
+}
+
+/// Launcher bundle manifest bundled inside `Replayo-windows-x64.zip`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherManifest {
+    pub version: String,
+    pub exe: String,
+    #[serde(default)]
+    pub files: Vec<LauncherManifestFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherManifestFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Resolved update metadata ready for download & installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableUpdate {
+    pub channel: String,
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub published_at: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub sha256: String,
+    pub api_asset_url: Option<String>,
+    pub msi_name: Option<String>,
+    pub msi_url: Option<String>,
+    pub msi_sha256: Option<String>,
+    pub msi_api_asset_url: Option<String>,
+}
+
+/// Outcome of applying an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    PortableRelaunched,
+    MsiInstallerLaunched,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(AvailableUpdate),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Applying {
+        version: String,
+    },
+    ReadyToRestart {
+        version: String,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    prerelease: bool,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    url: String,
+    browser_download_url: String,
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
+}
+
+fn apply_auth(
+    mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    token: Option<&str>,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    req
+}
+
+/// Parses Git Smart HTTP `info/refs?service=git-upload-pack` output to extract the
+/// commit SHA for `refs/heads/<branch>` without caching delay.
+pub fn parse_updates_ref_sha(bytes: &[u8], branch: &str) -> Option<String> {
+    let target_ref = format!("refs/heads/{branch}");
+    let text = String::from_utf8_lossy(bytes);
+    let mut i = 0usize;
+    let raw = text.as_bytes();
+
+    // Parse Git pkt-line frames: 4 hex length digits + payload.
+    while i + 4 <= raw.len() {
+        let Ok(len_str) = std::str::from_utf8(&raw[i..i + 4]) else {
+            break;
+        };
+        if len_str == "0000" {
+            i += 4;
+            continue;
+        }
+        let Ok(pkt_len) = usize::from_str_radix(len_str, 16) else {
+            // Fall back to line-based search if non-pkt text.
+            break;
+        };
+        if pkt_len < 4 || i + pkt_len > raw.len() {
+            break;
+        }
+        let payload = &text[i + 4..i + pkt_len];
+        let payload_clean = payload.split('\0').next().unwrap_or(payload).trim();
+        if let Some((sha, ref_name)) = payload_clean.split_once(' ')
+            && ref_name.trim() == target_ref
+            && sha.len() == 40
+            && sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(sha.to_owned());
+        }
+        i += pkt_len;
+    }
+
+    // Fallback plain-line scan
+    for line in text.lines() {
+        let cleaned = line.split('\0').next().unwrap_or(line).trim();
+        if let Some((sha, ref_name)) = cleaned.split_once(' ')
+            && ref_name.trim() == target_ref
+            && sha.len() >= 40
+        {
+            let tail = &sha[sha.len() - 40..];
+            if tail.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(tail.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_newer_version(current_str: &str, remote_str: &str) -> bool {
+    let clean_cur = current_str.trim().trim_start_matches('v');
+    let clean_rem = remote_str.trim().trim_start_matches('v');
+    match (Version::parse(clean_cur), Version::parse(clean_rem)) {
+        (Ok(cur), Ok(rem)) => rem > cur,
+        _ => false,
+    }
+}
+
+/// Parses `update.json` and extracts an update if newer than `current_version`.
+pub fn select_update_from_manifest(
+    json_str: &str,
+    current_version: &str,
+    channel: &str,
+) -> Result<Option<AvailableUpdate>, String> {
+    let manifest: UpdateManifest =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid update.json: {e}"))?;
+    let chosen_channel = if manifest.channels.contains_key(channel) {
+        channel
+    } else if manifest.channels.contains_key("stable") {
+        "stable"
+    } else {
+        return Ok(None);
+    };
+    let Some(info) = manifest.channels.get(chosen_channel) else {
+        return Ok(None);
+    };
+    if !is_newer_version(current_version, &info.version) {
+        return Ok(None);
+    }
+
+    Ok(Some(AvailableUpdate {
+        channel: chosen_channel.to_owned(),
+        version: info.version.clone(),
+        tag: info.tag.clone(),
+        notes: info.notes.clone(),
+        published_at: info.published_at.clone(),
+        asset_name: if info.asset_name.is_empty() {
+            PORTABLE_ZIP_NAME.to_owned()
+        } else {
+            info.asset_name.clone()
+        },
+        asset_url: info.asset_url.clone(),
+        sha256: info.sha256.clone(),
+        api_asset_url: None,
+        msi_name: info.msi_name.clone(),
+        msi_url: info.msi_url.clone(),
+        msi_sha256: info.msi_sha256.clone(),
+        msi_api_asset_url: None,
+    }))
+}
+
+fn fetch_update_json_uncached(token: Option<&str>) -> Result<String, String> {
+    let http = agent();
+    // 1. Instant SHA resolution via Git Smart HTTP (uncached)
+    let refs_url = format!(
+        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git/info/refs?service=git-upload-pack"
+    );
+    if let Ok(mut resp) = apply_auth(http.get(&refs_url), token).call()
+        && let Ok(bytes) = resp.body_mut().read_to_vec()
+        && let Some(sha) = parse_updates_ref_sha(&bytes, UPDATES_BRANCH)
+    {
+        let raw_url = format!(
+            "https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{sha}/update.json"
+        );
+        if let Ok(mut raw_resp) = apply_auth(http.get(&raw_url), token).call()
+            && let Ok(text) = raw_resp.body_mut().read_to_string()
+        {
+            return Ok(text);
+        }
+    }
+
+    // 2. Fallback: GitHub REST contents API (supports private repo + token cleanly)
+    let api_url = format!(
+        "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/update.json?ref={UPDATES_BRANCH}"
+    );
+    let mut resp = apply_auth(
+        http.get(&api_url)
+            .header("Accept", "application/vnd.github.raw+json")
+            .header("X-GitHub-Api-Version", "2022-11-28"),
+        token,
+    )
+    .call()
+    .map_err(|e| format!("Failed checking updates: {e}"))?;
+
+    resp.body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading update.json: {e}"))
+}
+
+fn fetch_from_github_releases(
+    current_version: &str,
+    channel: &str,
+    token: Option<&str>,
+) -> Result<Option<AvailableUpdate>, String> {
+    let http = agent();
+    let url = format!(
+        "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases?per_page=20"
+    );
+    let mut resp = apply_auth(
+        http.get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28"),
+        token,
+    )
+    .call()
+    .map_err(|e| format!("GitHub releases check failed: {e}"))?;
+
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Read releases body: {e}"))?;
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(&text).map_err(|e| format!("Parse releases JSON: {e}"))?;
+
+    let allow_pre = channel.eq_ignore_ascii_case("beta");
+    let mut best: Option<(Version, AvailableUpdate)> = None;
+
+    for rel in releases {
+        if !allow_pre && rel.prerelease {
+            continue;
+        }
+        let ver_str = rel.tag_name.trim_start_matches('v');
+        let Ok(ver) = Version::parse(ver_str) else {
+            continue;
+        };
+        if !is_newer_version(current_version, ver_str) {
+            continue;
+        }
+        let zip_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(PORTABLE_ZIP_NAME));
+        let msi_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"));
+        let Some(zip_a) = zip_asset else {
+            continue;
+        };
+
+        let candidate = AvailableUpdate {
+            channel: channel.to_owned(),
+            version: ver_str.to_owned(),
+            tag: rel.tag_name.clone(),
+            notes: rel.body,
+            published_at: rel.published_at,
+            asset_name: zip_a.name.clone(),
+            asset_url: zip_a.browser_download_url.clone(),
+            sha256: String::new(),
+            api_asset_url: Some(zip_a.url.clone()),
+            msi_name: msi_asset.map(|m| m.name.clone()),
+            msi_url: msi_asset.map(|m| m.browser_download_url.clone()),
+            msi_sha256: None,
+            msi_api_asset_url: msi_asset.map(|m| m.url.clone()),
+        };
+
+        if best.as_ref().is_none_or(|(b, _)| ver > *b) {
+            best = Some((ver, candidate));
+        }
+    }
+
+    Ok(best.map(|(_, u)| u))
+}
+
+fn attach_api_asset_urls(update: &mut AvailableUpdate, token: Option<&str>) {
+    if token.map(str::trim).is_none_or(str::is_empty) {
+        return;
+    }
+    let http = agent();
+    let tag_url = format!(
+        "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{}",
+        update.tag
+    );
+    if let Ok(mut resp) = apply_auth(
+        http.get(&tag_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28"),
+        token,
+    )
+    .call()
+        && let Ok(text) = resp.body_mut().read_to_string()
+        && let Ok(rel) = serde_json::from_str::<GitHubRelease>(&text)
+    {
+        if let Some(a) = rel.assets.iter().find(|a| a.name == update.asset_name) {
+            update.api_asset_url = Some(a.url.clone());
+        }
+        if let Some(ref msi_name) = update.msi_name
+            && let Some(m) = rel.assets.iter().find(|a| &a.name == msi_name)
+        {
+            update.msi_api_asset_url = Some(m.url.clone());
+        }
+    }
+}
+
+/// Checks for an update matching `channel` (`"stable"` or `"beta"`).
+/// Uses the `Launcher` zero-cache Git SHA -> `raw.githubusercontent.com/<sha>/update.json`
+/// flow first, falling back to the GitHub REST API and Releases endpoints.
+pub fn check_for_updates(
+    current_version: &str,
+    channel: &str,
+    github_token: Option<&str>,
+) -> Result<Option<AvailableUpdate>, String> {
+    match fetch_update_json_uncached(github_token) {
+        Ok(json) => {
+            let mut found = select_update_from_manifest(&json, current_version, channel)?;
+            if let Some(ref mut upd) = found {
+                attach_api_asset_urls(upd, github_token);
+            }
+            Ok(found)
+        }
+        Err(manifest_err) => {
+            match fetch_from_github_releases(current_version, channel, github_token) {
+                Ok(found) => Ok(found),
+                Err(rel_err) => Err(format!("{manifest_err}; {rel_err}")),
+            }
+        }
+    }
+}
+
+fn stream_download_and_hash(
+    primary_url: &str,
+    api_asset_url: Option<&str>,
+    token: Option<&str>,
+    dest: &Path,
+    on_progress: &impl Fn(u64, Option<u64>),
+) -> Result<String, String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create download dir: {e}"))?;
+    }
+    let http = agent();
+    let has_token = token.map(str::trim).is_some_and(|t| !t.is_empty());
+
+    let resp = if has_token && let Some(api_url) = api_asset_url {
+        apply_auth(http.get(api_url).header("Accept", "application/octet-stream"), token)
+            .call()
+            .or_else(|_| apply_auth(http.get(primary_url), token).call())
+    } else {
+        apply_auth(http.get(primary_url), token).call()
+    }
+    .map_err(|e| format!("Download failed: {e}"))?;
+
+    let total = resp
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let mut reader = resp.into_body().into_reader();
+    let mut file = File::create(dest).map_err(|e| format!("create temp file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("read download stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        if downloaded > MAX_DOWNLOAD_BYTES {
+            return Err("Downloaded update archive exceeds safety limit".to_owned());
+        }
+        file.write_all(&buf[..n]).map_err(|e| format!("write download file: {e}"))?;
+        hasher.update(&buf[..n]);
+        on_progress(downloaded, total);
+    }
+    file.flush().map_err(|e| format!("flush download file: {e}"))?;
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("open for hash {}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("read for hash: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn is_safe_relative_path(path: &Path) -> bool {
+    !path.is_absolute()
+        && path.components().all(|c| !matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
+/// Safely extracts a zip archive preventing zip-slip directory traversal.
+pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| format!("create staging dir: {e}"))?;
+
+    let file = File::open(zip_path).map_err(|e| format!("open zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("invalid zip archive: {e}"))?;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).map_err(|e| format!("read zip entry: {e}"))?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(format!("Unsafe zip path entry detected at index {idx}"));
+        };
+        if !is_safe_relative_path(&rel) {
+            return Err(format!("Rejected unsafe path in zip: {}", rel.display()));
+        }
+        let target = dest_dir.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| format!("create dir: {e}"))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("create entry parent: {e}"))?;
+            }
+            let mut out = File::create(&target).map_err(|e| format!("create extracted file: {e}"))?;
+            io::copy(&mut entry, &mut out).map_err(|e| format!("extract file contents: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `launcher-manifest.json` inside `staging_dir` if present and returns the exe relative path.
+pub fn verify_staged_launcher_bundle(staging_dir: &Path) -> Result<String, String> {
+    let manifest_path = staging_dir.join("launcher-manifest.json");
+    if !manifest_path.exists() {
+        let fallback_exe = if staging_dir.join("Replayo.exe").exists() {
+            "Replayo.exe"
+        } else {
+            return Err("Staged update archive does not contain Replayo.exe or launcher-manifest.json".to_owned());
+        };
+        return Ok(fallback_exe.to_owned());
+    }
+
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read launcher-manifest.json: {e}"))?;
+    let manifest: LauncherManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("parse launcher-manifest.json: {e}"))?;
+
+    for item in &manifest.files {
+        let rel = Path::new(&item.path);
+        if !is_safe_relative_path(rel) {
+            return Err(format!("Unsafe manifest path: {}", item.path));
+        }
+        let full = staging_dir.join(rel);
+        let meta = fs::metadata(&full)
+            .map_err(|e| format!("missing manifest file {}: {e}", item.path))?;
+        if meta.len() != item.size {
+            return Err(format!(
+                "size mismatch for {}: expected {}, got {}",
+                item.path,
+                item.size,
+                meta.len()
+            ));
+        }
+        let got_hash = sha256_file(&full)?;
+        if !got_hash.eq_ignore_ascii_case(&item.sha256) {
+            return Err(format!("SHA-256 mismatch for {}", item.path));
+        }
+    }
+
+    if !staging_dir.join(&manifest.exe).exists() {
+        return Err(format!("Manifest executable missing: {}", manifest.exe));
+    }
+    Ok(manifest.exe)
+}
+
+fn copy_dir_replace(src: &Path, dst: &Path, protect_exe_name: &str) -> Result<(), String> {
+    for entry in fs::read_dir(src).map_err(|e| format!("read staging dir: {e}"))? {
+        let entry = entry.map_err(|e| format!("staging dir entry: {e}"))?;
+        let name = entry.file_name();
+        let name_lossy = name.to_string_lossy();
+        if name_lossy == "launcher-manifest.json" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if src_path.is_dir() {
+            fs::create_dir_all(&dst_path).map_err(|e| format!("create dir: {e}"))?;
+            copy_dir_replace(&src_path, &dst_path, protect_exe_name)?;
+        } else {
+            if name_lossy.eq_ignore_ascii_case(protect_exe_name) && dst_path.exists() {
+                let backup = dst_path.with_extension("exe.old");
+                let _ = fs::remove_file(&backup);
+                fs::rename(&dst_path, &backup)
+                    .map_err(|e| format!("rename active executable: {e}"))?;
+            }
+            if fs::rename(&src_path, &dst_path).is_err() {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|e| format!("install {}: {e}", dst_path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Downloads and applies an update, picking atomic portable swap when running
+/// from a writable directory or launching an MSI upgrade when installed system-wide.
+pub fn install_update_and_relaunch(
+    update: &AvailableUpdate,
+    github_token: Option<&str>,
+    on_progress: impl Fn(u64, Option<u64>),
+) -> Result<UpdateOutcome, String> {
+    let current_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or("current_exe has no parent directory")?
+        .to_path_buf();
+
+    if is_portable_install() || update.msi_url.is_none() {
+        apply_portable_update(update, github_token, &current_exe, &exe_dir, on_progress)
+    } else {
+        apply_msi_update(update, github_token, &current_exe, on_progress)
+    }
+}
+
+fn apply_portable_update(
+    update: &AvailableUpdate,
+    github_token: Option<&str>,
+    current_exe: &Path,
+    exe_dir: &Path,
+    on_progress: impl Fn(u64, Option<u64>),
+) -> Result<UpdateOutcome, String> {
+    let work_dir = app_data_dir().join("updater");
+    let zip_path = work_dir.join(&update.asset_name);
+    let staging_dir = exe_dir.join("_update_staging");
+
+    let got_sha = stream_download_and_hash(
+        &update.asset_url,
+        update.api_asset_url.as_deref(),
+        github_token,
+        &zip_path,
+        &on_progress,
+    )?;
+
+    if !update.sha256.trim().is_empty() && !got_sha.eq_ignore_ascii_case(update.sha256.trim()) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(format!(
+            "SHA-256 verification failed (expected {}, got {got_sha})",
+            update.sha256
+        ));
+    }
+
+    extract_zip_safely(&zip_path, &staging_dir)?;
+    let _ = fs::remove_file(&zip_path);
+    let exe_rel = verify_staged_launcher_bundle(&staging_dir)?;
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Replayo.exe");
+
+    copy_dir_replace(&staging_dir, exe_dir, exe_name)?;
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    let launch_exe = exe_dir.join(exe_rel);
+    let target_exe = if launch_exe.exists() {
+        launch_exe
+    } else {
+        current_exe.to_path_buf()
+    };
+
+    Command::new(&target_exe)
+        .arg("--updated")
+        .spawn()
+        .map_err(|e| format!("Failed to relaunch {}: {e}", target_exe.display()))?;
+    Ok(UpdateOutcome::PortableRelaunched)
+}
+
+fn apply_msi_update(
+    update: &AvailableUpdate,
+    github_token: Option<&str>,
+    current_exe: &Path,
+    on_progress: impl Fn(u64, Option<u64>),
+) -> Result<UpdateOutcome, String> {
+    let msi_url = update
+        .msi_url
+        .as_deref()
+        .ok_or("No MSI download URL in update metadata")?;
+    let msi_name = update
+        .msi_name
+        .as_deref()
+        .unwrap_or("Replayo-update.msi");
+    let msi_path = std::env::temp_dir().join(msi_name);
+
+    let got_sha = stream_download_and_hash(
+        msi_url,
+        update.msi_api_asset_url.as_deref(),
+        github_token,
+        &msi_path,
+        &on_progress,
+    )?;
+
+    if let Some(expected) = update.msi_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !got_sha.eq_ignore_ascii_case(expected)
+    {
+        let _ = fs::remove_file(&msi_path);
+        return Err(format!("MSI SHA-256 verification failed: got {got_sha}"));
+    }
+
+    let script = format!(
+        "Start-Sleep -Seconds 1; Start-Process msiexec.exe -ArgumentList '/i','\"{}\"' ,'/passive','/norestart' -Wait; Start-Process -FilePath '{}' -ArgumentList '--updated'",
+        msi_path.display(),
+        current_exe.display()
+    );
+    Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .spawn()
+        .map_err(|e| format!("Failed launching MSI installer: {e}"))?;
+
+    Ok(UpdateOutcome::MsiInstallerLaunched)
+}
+
+/// Removes `.old` binaries and staging remnants after an `--updated` relaunch.
+pub fn cleanup_after_update() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let old = exe.with_extension("exe.old");
+        let _ = fs::remove_file(old);
+        let alt_old = exe.with_extension("old");
+        let _ = fs::remove_file(alt_old);
+        let _ = fs::remove_dir_all(dir.join("_update_staging"));
+    }
+    let _ = fs::remove_dir_all(app_data_dir().join("updater"));
+}
+
+#[allow(dead_code)]
+fn _temp_root_hint() -> PathBuf {
+    app_data_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use sha2::{Digest, Sha256};
+
+    use super::{
+        extract_zip_safely, hex_lower, is_newer_version, parse_updates_ref_sha,
+        select_update_from_manifest, verify_staged_launcher_bundle,
+    };
+
+    #[test]
+    fn parses_git_smart_http_updates_sha() {
+        let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let payload = format!("{sha} refs/heads/updates\n");
+        let pkt = format!("{:04x}{payload}", payload.len() + 4);
+        let body = format!("001e# service=git-upload-pack\n0000{pkt}0000");
+
+        let parsed = parse_updates_ref_sha(body.as_bytes(), "updates");
+        assert_eq!(parsed.as_deref(), Some(sha));
+    }
+
+    #[test]
+    fn selects_newer_channel_from_update_json() {
+        let json = r#"{
+            "schema": 1,
+            "channels": {
+                "stable": {
+                    "version": "0.2.0",
+                    "tag": "v0.2.0",
+                    "notes": "Hover scrub & separated audio tracks",
+                    "published_at": "2026-12-22T00:00:00Z",
+                    "asset_name": "Replayo-windows-x64.zip",
+                    "asset_url": "https://example.invalid/Replayo-windows-x64.zip",
+                    "sha256": "deadbeef"
+                }
+            }
+        }"#;
+
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+
+        let upd = select_update_from_manifest(json, "0.1.0", "stable")
+            .expect("valid manifest")
+            .expect("update detected");
+        assert_eq!(upd.version, "0.2.0");
+        assert_eq!(upd.tag, "v0.2.0");
+
+        let none = select_update_from_manifest(json, "0.2.0", "stable").expect("valid");
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn extracts_and_verifies_portable_launcher_bundle() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("replayo_upd_test_{unique}"));
+        fs::create_dir_all(&root).expect("tmp dir");
+        let zip_path = root.join("Replayo-windows-x64.zip");
+        let stage_dir = root.join("stage");
+
+        let exe_bytes = b"MZ-replayo-test-binary";
+        let exe_hash = hex_lower(&Sha256::digest(exe_bytes));
+        let manifest = format!(
+            r#"{{
+                "version": "0.2.0",
+                "exe": "Replayo.exe",
+                "files": [
+                    {{ "path": "Replayo.exe", "size": {}, "sha256": "{exe_hash}" }}
+                ]
+            }}"#,
+            exe_bytes.len()
+        );
+
+        {
+            let file = File::create(&zip_path).expect("zip file");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("Replayo.exe", opts).expect("exe entry");
+            zw.write_all(exe_bytes).expect("write exe");
+            zw.start_file("launcher-manifest.json", opts)
+                .expect("manifest entry");
+            zw.write_all(manifest.as_bytes()).expect("write manifest");
+            zw.finish().expect("finish zip");
+        }
+
+        extract_zip_safely(&zip_path, &stage_dir).expect("extract zip");
+        let exe = verify_staged_launcher_bundle(&stage_dir).expect("verify bundle");
+        assert_eq!(exe, "Replayo.exe");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

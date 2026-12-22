@@ -1,0 +1,21 @@
+[package]
+name = "replayo-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Instant zero-cache GitHub release self-updater for Replayo matching the Javacrafter Launcher update.json protocol."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+log = { workspace = true }
+replayo-core = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+ureq = { workspace = true }
+zip = { workspace = true }

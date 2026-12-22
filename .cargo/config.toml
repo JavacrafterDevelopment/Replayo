@@ -1,0 +1,4 @@
+# MSVC: link the C runtime statically so Replayo.exe runs on any Windows 10/11
+# machine without requiring an external Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

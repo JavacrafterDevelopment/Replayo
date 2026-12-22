@@ -1,1 +1,25 @@
 # Replayo
+
+A Windows-first Rust game clipping and multi-track recording studio inspired by Medal.tv, featuring cursor hover-to-scrub clip previews, separated process-isolated audio stems (**Game**, **Discord**, **Other System Audio**, **Microphone**), instant self-updating compatible with Javacrafter Launcher, and a seamlessly bundled **FilmCraft** non-linear editor.
+
+## Highlights
+
+- **Automatic Game Recognition**: Detects active games via Win32 foreground/visible window monitoring paired with a built-in competitive & AAA catalog plus custom process rules.
+- **Dashboard Hover-to-Scrub Preview**: Move your cursor left-to-right across any clip tile on the Clips & Library dashboard to smoothly scrub through frames before opening it.
+- **Instant Replay + Plain Session Recording**: Rolling replay buffer defaulting to **30 seconds** (`F8`), plus full-session unlimited recording (`F9`) and instant microphone mute (`F10`).
+- **Separated Audio Tracks + Bundled FilmCraft**:
+  - `V1` — Game Video (DXGI Desktop Duplication / GDI fallback, Media Foundation H.264 / `craft-video`)
+  - `A1` — Isolated Game Audio (`WASAPI` process loopback include)
+  - `A2` — Isolated Discord / Voice Chat (`Discord.exe` process tree loopback)
+  - `A3` — Other System Audio (Game & Discord excluded)
+  - `A4` — Dedicated Microphone input
+  - Opening any clip in Replayo's embedded FilmCraft tab loads all tracks directly onto a cohesive timeline for editing, mixing, and export inside the same window.
+- **Portable & MSI Installer + Instant Self-Update**:
+  - Portable zip (`Replayo-windows-x64.zip` with `launcher-manifest.json` + SHA-256 verification) compatible with **Javacrafter Launcher** and Replayo's Discord-style startup updater (`updates` branch `update.json`).
+  - Versioned Windows x64 MSI installer (`Replayo-<version>-x64.msi`) via WiX Toolset v5.
+
+## Credits & Licensing
+
+Replayo is dual-licensed under **MIT OR Apache-2.0**.
+
+Replayo embeds runtime editor crates and assets from [FilmCraft](https://github.com/storytold/filmcraft) (`MIT OR Apache-2.0`) under `vendor/filmcraft/`. See `vendor/filmcraft/NOTICE` and `vendor/filmcraft/ATTRIBUTION.md` for attribution and third-party license details.

@@ -1,0 +1,1092 @@
+//! Screen capture (Windows DXGI Desktop Duplication + GDI BitBlt fallback), fast fixed-point
+//! BGRA -> YUV420 scaling, thumbnail downscaling, and H.264 video encoding (Windows Media
+//! Foundation MFT with pure-Rust `craft_video` fallback).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, Preset, Profile, RateControl, YuvFrame};
+use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
+
+/// Captured BGRA desktop frame (top-down row order, 4 bytes per pixel).
+#[derive(Debug, Clone)]
+pub struct BgraFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Planar 8-bit 4:2:0 YUV frame ready for H.264 encoding (even dimensions).
+#[derive(Debug, Clone)]
+pub struct YuvPlanes {
+    pub width: u32,
+    pub height: u32,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+}
+
+/// Trait implemented by H.264 encoder backends.
+pub trait VideoEncoder: Send {
+    fn encode_yuv(
+        &mut self,
+        yuv: &YuvPlanes,
+        pts_ticks: i64,
+        duration_ticks: u32,
+    ) -> Result<Vec<EncodedVideoPacket>, String>;
+    fn flush(&mut self, duration_ticks: u32) -> Vec<EncodedVideoPacket>;
+    fn sps_pps(&self) -> (Vec<u8>, Vec<u8>);
+    fn backend_name(&self) -> &'static str;
+}
+
+/// Reusable BGRA -> YUV420 scaler with precomputed source pixel coordinate maps.
+#[derive(Debug, Default)]
+pub struct BgraScaler {
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    x_map: Vec<usize>,
+    y_map: Vec<usize>,
+}
+
+impl BgraScaler {
+    pub fn convert(&mut self, src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> YuvPlanes {
+        let dw = (dst_w & !1).max(2);
+        let dh = (dst_h & !1).max(2);
+        if src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) * 4 {
+            return blank_yuv(dw, dh);
+        }
+
+        if self.src_w != src_w || self.src_h != src_h || self.dst_w != dw || self.dst_h != dh {
+            self.rebuild_maps(src_w, src_h, dw, dh);
+        }
+
+        let w = dw as usize;
+        let h = dh as usize;
+        let cw = w / 2;
+        let ch = h / 2;
+        let mut y_plane = vec![16u8; w * h];
+        let mut u_plane = vec![128u8; cw * ch];
+        let mut v_plane = vec![128u8; cw * ch];
+        let src_stride = (src_w as usize) * 4;
+
+        for dy in 0..h {
+            let row_off = self.y_map[dy] * src_stride;
+            let y_row = &mut y_plane[dy * w..(dy + 1) * w];
+            let write_uv = (dy & 1) == 0;
+            let uv_base = (dy >> 1) * cw;
+
+            for dx in 0..w {
+                let px = row_off + self.x_map[dx] * 4;
+                let b = i32::from(src[px]);
+                let g = i32::from(src[px + 1]);
+                let r = i32::from(src[px + 2]);
+                let y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                y_row[dx] = y_val.clamp(0, 255) as u8;
+
+                if write_uv && (dx & 1) == 0 {
+                    let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                    let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                    let c_idx = uv_base + (dx >> 1);
+                    u_plane[c_idx] = u_val.clamp(0, 255) as u8;
+                    v_plane[c_idx] = v_val.clamp(0, 255) as u8;
+                }
+            }
+        }
+
+        YuvPlanes {
+            width: dw,
+            height: dh,
+            y: y_plane,
+            u: u_plane,
+            v: v_plane,
+        }
+    }
+
+    fn rebuild_maps(&mut self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) {
+        self.src_w = src_w;
+        self.src_h = src_h;
+        self.dst_w = dst_w;
+        self.dst_h = dst_h;
+        self.x_map = (0..dst_w as usize)
+            .map(|x| ((x as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize)
+            .collect();
+        self.y_map = (0..dst_h as usize)
+            .map(|y| ((y as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize)
+            .collect();
+    }
+}
+
+/// Scales a BGRA frame into packed RGBA bytes for clip hover-scrubbing thumbnails.
+pub fn downscale_bgra_to_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return vec![0; (dst_w * dst_h * 4) as usize];
+    }
+    if src.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return vec![0; (dst_w * dst_h * 4) as usize];
+    }
+
+    let mut out = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+    let src_stride = (src_w as usize) * 4;
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h)) as usize;
+        let row = sy * src_stride;
+        for dx in 0..dst_w {
+            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w)) as usize;
+            let px = row + sx * 4;
+            out.push(src[px + 2]);
+            out.push(src[px + 1]);
+            out.push(src[px]);
+            out.push(255);
+        }
+    }
+    out
+}
+
+pub fn blank_yuv(width: u32, height: u32) -> YuvPlanes {
+    let w = (width & !1).max(2) as usize;
+    let h = (height & !1).max(2) as usize;
+    YuvPlanes {
+        width: w as u32,
+        height: h as u32,
+        y: vec![16u8; w * h],
+        u: vec![128u8; (w / 2) * (h / 2)],
+        v: vec![128u8; (w / 2) * (h / 2)],
+    }
+}
+
+/// Pure-Rust H.264 encoder powered by `craft_video::h264::Encoder`.
+pub struct CraftH264Encoder {
+    inner: Encoder,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    uv_stride: usize,
+    y_stride: usize,
+}
+
+impl CraftH264Encoder {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        let w = (width & !1).max(16);
+        let h = (height & !1).max(16);
+        let mut cfg = EncoderConfig::new(w, h, fps.max(1), 1);
+        cfg.profile = Profile::Baseline;
+        cfg.preset = Preset::Speed;
+        cfg.bframes = 0;
+        cfg.rate = RateControl::Cbr {
+            kbps: bitrate_kbps.clamp(1_000, 120_000),
+        };
+        cfg.keyint = fps.max(1);
+        cfg.format = PacketFormat::AnnexB;
+        cfg.scenecut = false;
+        cfg.aud = false;
+        cfg.writer = "Replayo".to_owned();
+
+        let inner = Encoder::new(cfg).map_err(|e| format!("H264 encoder init failed: {e}"))?;
+        let (sps, pps) = parse_avcc_sps_pps(&inner.avcc());
+        Ok(Self {
+            inner,
+            sps,
+            pps,
+            y_stride: w as usize,
+            uv_stride: (w as usize) / 2,
+        })
+    }
+
+    fn map_packets(&mut self, packets: Vec<craft_video::h264::Packet>, duration_ticks: u32) -> Vec<EncodedVideoPacket> {
+        let mut out = Vec::with_capacity(packets.len());
+        for pkt in packets {
+            let (avcc, sps_list, pps_list) = annexb_to_avcc(&pkt.data);
+            if let Some(first_sps) = sps_list.into_iter().next() {
+                self.sps = first_sps;
+            }
+            if let Some(first_pps) = pps_list.into_iter().next() {
+                self.pps = first_pps;
+            }
+            if !avcc.is_empty() {
+                out.push(EncodedVideoPacket {
+                    avcc_data: avcc,
+                    keyframe: pkt.keyframe,
+                    duration_ticks,
+                    pts_ticks: pkt.pts.saturating_mul(i64::from(duration_ticks)),
+                });
+            }
+        }
+        out
+    }
+}
+
+impl VideoEncoder for CraftH264Encoder {
+    fn encode_yuv(
+        &mut self,
+        yuv: &YuvPlanes,
+        pts_ticks: i64,
+        duration_ticks: u32,
+    ) -> Result<Vec<EncodedVideoPacket>, String> {
+        let frame_idx = pts_ticks / i64::from(duration_ticks.max(1));
+        let frame = YuvFrame {
+            y: &yuv.y,
+            u: &yuv.u,
+            v: &yuv.v,
+            y_stride: self.y_stride,
+            uv_stride: self.uv_stride,
+        };
+        let packets = self
+            .inner
+            .encode(&frame, frame_idx)
+            .map_err(|e| format!("H264 encode failed: {e}"))?;
+        Ok(self.map_packets(packets, duration_ticks))
+    }
+
+    fn flush(&mut self, duration_ticks: u32) -> Vec<EncodedVideoPacket> {
+        let packets = self.inner.flush();
+        self.map_packets(packets, duration_ticks)
+    }
+
+    fn sps_pps(&self) -> (Vec<u8>, Vec<u8>) {
+        (self.sps.clone(), self.pps.clone())
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "craft-h264"
+    }
+}
+
+fn parse_avcc_sps_pps(avcc: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    if avcc.len() < 8 {
+        return (Vec::new(), Vec::new());
+    }
+    let num_sps = (avcc[5] & 0x1F) as usize;
+    let mut pos = 6usize;
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
+    for i in 0..num_sps {
+        if pos + 2 > avcc.len() {
+            return (sps, pps);
+        }
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len > avcc.len() {
+            return (sps, pps);
+        }
+        if i == 0 {
+            sps = avcc[pos..pos + len].to_vec();
+        }
+        pos += len;
+    }
+    if pos >= avcc.len() {
+        return (sps, pps);
+    }
+    let num_pps = avcc[pos] as usize;
+    pos += 1;
+    if num_pps > 0 && pos + 2 <= avcc.len() {
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len <= avcc.len() {
+            pps = avcc[pos..pos + len].to_vec();
+        }
+    }
+    (sps, pps)
+}
+
+/// Creates the best available H.264 encoder for the host platform.
+pub fn create_h264_encoder(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> Result<Box<dyn VideoEncoder>, String> {
+    #[cfg(windows)]
+    {
+        static MF_FAILED: AtomicBool = AtomicBool::new(false);
+        if !MF_FAILED.load(Ordering::Relaxed) {
+            match win::MfH264Encoder::new(width, height, fps, bitrate_kbps) {
+                Ok(enc) => {
+                    log::info!("Video encoder active: Media Foundation H264 ({width}x{height}@{fps})");
+                    return Ok(Box::new(enc));
+                }
+                Err(err) => {
+                    log::warn!("Media Foundation H264 unavailable ({err}); falling back to craft-h264");
+                    MF_FAILED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (&AtomicBool::new(false), Ordering::Relaxed);
+
+    let enc = CraftH264Encoder::new(width, height, fps, bitrate_kbps)?;
+    log::info!("Video encoder active: craft-h264 ({width}x{height}@{fps})");
+    Ok(Box::new(enc))
+}
+
+/// Stateful screen capturer matching the monitor containing an optional target window handle.
+pub struct ScreenCapturer {
+    #[cfg(windows)]
+    win: win::WinScreenCapturer,
+}
+
+impl Default for ScreenCapturer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScreenCapturer {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            win: win::WinScreenCapturer::new(),
+        }
+    }
+
+    /// Captures the current frame of the monitor displaying `target_hwnd` (or primary display).
+    /// Returns `Ok(None)` when no new desktop swap occurred since the previous frame.
+    pub fn capture(&mut self, target_hwnd: Option<isize>) -> Result<Option<BgraFrame>, String> {
+        #[cfg(windows)]
+        {
+            self.win.capture(target_hwnd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target_hwnd;
+            Ok(None)
+        }
+    }
+
+    pub fn fallback_dimensions(&self, target_hwnd: Option<isize>) -> (u32, u32) {
+        #[cfg(windows)]
+        {
+            win::monitor_dimensions(target_hwnd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target_hwnd;
+            (1920, 1080)
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win {
+    use std::ffi::c_void;
+    use std::mem::{ManuallyDrop, size_of};
+    use std::ptr;
+
+    use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
+    use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+        HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
+        SelectObject,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_SUBTYPE,
+        MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    };
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use windows::core::Interface;
+
+    use super::{BgraFrame, VideoEncoder, YuvPlanes};
+
+    pub fn monitor_dimensions(target_hwnd: Option<isize>) -> (u32, u32) {
+        let rect = target_monitor_rect(target_hwnd);
+        let w = (rect.right - rect.left).max(640) as u32;
+        let h = (rect.bottom - rect.top).max(360) as u32;
+        (w & !1, h & !1)
+    }
+
+    fn target_monitor(target_hwnd: Option<isize>) -> HMONITOR {
+        let hwnd = HWND(target_hwnd.unwrap_or(0) as *mut c_void);
+        // SAFETY: `MonitorFromWindow` accepts null/invalid HWND with `MONITOR_DEFAULTTOPRIMARY`.
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) }
+    }
+
+    fn target_monitor_rect(target_hwnd: Option<isize>) -> RECT {
+        let mon = target_monitor(target_hwnd);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info.cbSize` is initialized before calling `GetMonitorInfoW`.
+        if unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool() {
+            return info.rcMonitor;
+        }
+        // SAFETY: Standard system metrics lookup.
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1920);
+        // SAFETY: Standard system metrics lookup.
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1080);
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        }
+    }
+
+    pub struct WinScreenCapturer {
+        device: Option<ID3D11Device>,
+        ctx: Option<ID3D11DeviceContext>,
+        dupl: Option<IDXGIOutputDuplication>,
+        staging: Option<ID3D11Texture2D>,
+        staging_size: (u32, u32),
+        active_monitor: isize,
+        dxgi_broken_until_retry: u32,
+    }
+
+    impl WinScreenCapturer {
+        pub fn new() -> Self {
+            Self {
+                device: None,
+                ctx: None,
+                dupl: None,
+                staging: None,
+                staging_size: (0, 0),
+                active_monitor: 0,
+                dxgi_broken_until_retry: 0,
+            }
+        }
+
+        pub fn capture(&mut self, target_hwnd: Option<isize>) -> Result<Option<BgraFrame>, String> {
+            let mon = target_monitor(target_hwnd);
+            let mon_id = mon.0 as isize;
+            if mon_id != self.active_monitor && self.dupl.is_some() {
+                self.dupl = None;
+                self.staging = None;
+            }
+            self.active_monitor = mon_id;
+
+            if self.dxgi_broken_until_retry == 0 {
+                match self.capture_dxgi(mon) {
+                    Ok(Some(frame)) => return Ok(Some(frame)),
+                    Ok(None) => return Ok(None),
+                    Err(err) => {
+                        log::debug!("DXGI capture unavailable/reset ({err}); using GDI fallback");
+                        self.dupl = None;
+                        self.dxgi_broken_until_retry = 120;
+                    }
+                }
+            } else {
+                self.dxgi_broken_until_retry -= 1;
+            }
+
+            capture_gdi(target_hwnd).map(Some)
+        }
+
+        fn ensure_dxgi(&mut self, mon: HMONITOR) -> Result<(), String> {
+            if self.device.is_none() || self.ctx.is_none() {
+                let mut dev = None;
+                let mut ctx = None;
+                // SAFETY: Standard Direct3D 11 device creation with null adapter (default GPU).
+                unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev),
+                        None,
+                        Some(&mut ctx),
+                    )
+                }
+                .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+                self.device = dev;
+                self.ctx = ctx;
+            }
+
+            if self.dupl.is_some() {
+                return Ok(());
+            }
+
+            let device = self.device.as_ref().ok_or("missing D3D11 device")?;
+            let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
+            // SAFETY: Valid `IDXGIDevice` COM interface.
+            let adapter = unsafe { dxgi_dev.GetAdapter() }.map_err(|e| format!("GetAdapter: {e}"))?;
+
+            let mut idx = 0u32;
+            let mut fallback_out = None;
+            loop {
+                // SAFETY: Enumerating DXGI adapter outputs starting at index 0.
+                let Ok(out) = (unsafe { adapter.EnumOutputs(idx) }) else {
+                    break;
+                };
+                // SAFETY: Reading `DXGI_OUTPUT_DESC`.
+                if let Ok(desc) = unsafe { out.GetDesc() } {
+                    let is_match = desc.Monitor == mon;
+                    if is_match || fallback_out.is_none() {
+                        let candidate = Some(out.clone());
+                        if is_match {
+                            fallback_out = candidate;
+                            break;
+                        }
+                        fallback_out = candidate;
+                    }
+                }
+                idx += 1;
+            }
+
+            let output = fallback_out.ok_or("No DXGI output found")?;
+            let output1: IDXGIOutput1 = output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?;
+            // SAFETY: Valid `IDXGIOutput1` and D3D11 device.
+            let dupl = unsafe { output1.DuplicateOutput(device) }
+                .map_err(|e| format!("DuplicateOutput: {e}"))?;
+            self.dupl = Some(dupl);
+            Ok(())
+        }
+
+        fn capture_dxgi(&mut self, mon: HMONITOR) -> Result<Option<BgraFrame>, String> {
+            self.ensure_dxgi(mon)?;
+            let dupl = self.dupl.as_ref().ok_or("missing duplication")?;
+            let device = self.device.as_ref().ok_or("missing D3D11 device")?;
+            let ctx = self.ctx.as_ref().ok_or("missing D3D11 context")?;
+
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res = None;
+            // SAFETY: Valid `IDXGIOutputDuplication`.
+            let acquire = unsafe { dupl.AcquireNextFrame(16, &mut info, &mut res) };
+            if let Err(err) = acquire {
+                if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    self.dupl = None;
+                }
+                return Err(format!("AcquireNextFrame: {err}"));
+            }
+
+            let result = (|| -> Result<Option<BgraFrame>, String> {
+                let res = res.ok_or("missing acquired DXGI resource")?;
+                let tex: ID3D11Texture2D = res.cast().map_err(|e| format!("ID3D11Texture2D: {e}"))?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: Valid `ID3D11Texture2D` pointer.
+                unsafe { tex.GetDesc(&mut desc) };
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                    return Err("Desktop format is not B8G8R8A8_UNORM".to_owned());
+                }
+
+                if self.staging.is_none() || self.staging_size != (desc.Width, desc.Height) {
+                    let mut st_desc = desc;
+                    st_desc.BindFlags = 0;
+                    st_desc.MiscFlags = 0;
+                    st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    st_desc.Usage = D3D11_USAGE_STAGING;
+                    let mut staging = None;
+                    // SAFETY: Creating a CPU-readable staging texture matching the desktop format.
+                    unsafe { device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }
+                        .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
+                    self.staging = staging;
+                    self.staging_size = (desc.Width, desc.Height);
+                }
+
+                let staging = self.staging.as_ref().ok_or("missing staging texture")?;
+                // SAFETY: Both resources have identical dimensions and format.
+                unsafe { ctx.CopyResource(staging, &tex) };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: Mapping staging texture for CPU read; paired with `Unmap`.
+                unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+                    .map_err(|e| format!("Context::Map: {e}"))?;
+
+                let row_bytes = (desc.Width as usize) * 4;
+                let mut bgra = vec![0u8; row_bytes * (desc.Height as usize)];
+                let pitch = mapped.RowPitch as usize;
+                for y in 0..desc.Height as usize {
+                    // SAFETY: `mapped.pData` is valid for `desc.Height * mapped.RowPitch` bytes
+                    // while mapped.
+                    let src_row = unsafe {
+                        std::slice::from_raw_parts(
+                            (mapped.pData as *const u8).add(y * pitch),
+                            row_bytes,
+                        )
+                    };
+                    bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                }
+                // SAFETY: Paired with `Map` above.
+                unsafe { ctx.Unmap(staging, 0) };
+
+                Ok(Some(BgraFrame {
+                    width: desc.Width,
+                    height: desc.Height,
+                    data: bgra,
+                }))
+            })();
+
+            // SAFETY: Always release acquired DXGI frame.
+            let _ = unsafe { dupl.ReleaseFrame() };
+            result
+        }
+    }
+
+    fn capture_gdi(target_hwnd: Option<isize>) -> Result<BgraFrame, String> {
+        let rect = target_monitor_rect(target_hwnd);
+        let width = (rect.right - rect.left).max(2);
+        let height = (rect.bottom - rect.top).max(2);
+
+        // SAFETY: Passing `HWND(null)` gets the virtual screen device context.
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return Err("GetDC(desktop) failed".to_owned());
+        }
+
+        // SAFETY: Valid screen HDC passed to `CreateCompatibleDC`.
+        let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if mem_dc.is_invalid() {
+            // SAFETY: Balancing `GetDC`.
+            unsafe {
+                let _ = ReleaseDC(None, screen_dc);
+            }
+            return Err("CreateCompatibleDC failed".to_owned());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = ptr::null_mut();
+        // SAFETY: Creating a 32-bit DIB section owned until `DeleteObject`.
+        let hbm = unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .map_err(|e| {
+                // SAFETY: Balancing earlier `CreateCompatibleDC` and `GetDC` on error path.
+                unsafe {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                }
+                format!("CreateDIBSection: {e}")
+            })?;
+
+        // SAFETY: Selecting newly created DIB into compatible DC and restoring previous object before cleanup.
+        let old_obj = unsafe { SelectObject(mem_dc, hbm.into()) };
+        // SAFETY: Copying pixels from the target monitor rectangle on desktop DC into DIB DC.
+        let blt_ok = unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                Some(screen_dc),
+                rect.left,
+                rect.top,
+                SRCCOPY | CAPTUREBLT,
+            )
+        };
+
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let out = if blt_ok.is_ok() && !bits.is_null() {
+            // SAFETY: `CreateDIBSection` allocates exact `width * height * 4` writable pixel bytes.
+            let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+            Ok(BgraFrame {
+                width: width as u32,
+                height: height as u32,
+                data: slice.to_vec(),
+            })
+        } else {
+            Err("GDI BitBlt failed".to_owned())
+        };
+
+        // SAFETY: Restoring GDI selection and freeing DC/bitmap handles cleanly.
+        unsafe {
+            let _ = SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        out
+    }
+
+    pub struct MfH264Encoder {
+        transform: IMFTransform,
+        width: u32,
+        height: u32,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+        nv12_buf: Vec<u8>,
+        out_buf_size: u32,
+        provides_samples: bool,
+        com_uninit: bool,
+    }
+
+    // SAFETY: `MfH264Encoder` is initialized on COM MTA and only owned/invoked by one capture thread at a time.
+    unsafe impl Send for MfH264Encoder {}
+
+    impl MfH264Encoder {
+        pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
+            // SAFETY: Initializing COM MTA before calling Media Foundation APIs.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let com_uninit = hr.is_ok();
+
+            // SAFETY: Standard Media Foundation startup on Windows.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .map_err(|e| format!("MFStartup: {e}"))?;
+
+            let out_info = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_H264,
+            };
+            let mut activates: *mut Option<IMFActivate> = ptr::null_mut();
+            let mut count = 0u32;
+            // SAFETY: Querying registered synchronous H.264 video encoder MFTs.
+            unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                    None,
+                    Some(&out_info),
+                    &mut activates,
+                    &mut count,
+                )
+            }
+            .map_err(|e| format!("MFTEnumEx H264: {e}"))?;
+
+            if count == 0 || activates.is_null() {
+                return Err("No synchronous Media Foundation H264 encoder available".to_owned());
+            }
+
+            // SAFETY: `MFTEnumEx` guarantees `count` entries in `activates` freed by `CoTaskMemFree`.
+            let slice = unsafe { std::slice::from_raw_parts(activates, count as usize) };
+            let mut transform_opt: Option<IMFTransform> = None;
+            for act in slice.iter().flatten() {
+                // SAFETY: Activating enumerated `IMFActivate`.
+                if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                    transform_opt = Some(mft);
+                    break;
+                }
+            }
+            // SAFETY: Free COM array returned by `MFTEnumEx`.
+            unsafe { CoTaskMemFree(Some(activates as *const c_void)) };
+
+            let transform = transform_opt.ok_or("Failed to activate H264 MFT")?;
+            configure_mft_types(&transform, width, height, fps, bitrate_kbps)?;
+
+            // SAFETY: Querying required output sample buffer allocation size.
+            let out_stream = unsafe { transform.GetOutputStreamInfo(0) }
+                .map_err(|e| format!("GetOutputStreamInfo: {e}"))?;
+            let provides_samples =
+                (out_stream.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+            let out_buf_size = out_stream.cbSize.max(512 * 1024);
+
+            // SAFETY: Notifying MFT that streaming is starting.
+            unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+                .map_err(|e| format!("MFT_MESSAGE_NOTIFY_START_OF_STREAM: {e}"))?;
+
+            Ok(Self {
+                transform,
+                width,
+                height,
+                sps: Vec::new(),
+                pps: Vec::new(),
+                nv12_buf: vec![0u8; (width as usize * height as usize * 3) / 2],
+                out_buf_size,
+                provides_samples,
+                com_uninit,
+            })
+        }
+
+        fn drain_output(&mut self, duration_ticks: u32) -> Vec<EncodedVideoPacket> {
+            let mut packets = Vec::new();
+            loop {
+                let mut sample_opt = if self.provides_samples {
+                    None
+                } else {
+                    // SAFETY: Creating output sample + memory buffer when MFT does not provide them.
+                    let Ok(s) = (unsafe { MFCreateSample() }) else {
+                        break;
+                    };
+                    // SAFETY: Allocating memory buffer for MFT output packet.
+                    let Ok(buf) = (unsafe { MFCreateMemoryBuffer(self.out_buf_size) }) else {
+                        break;
+                    };
+                    // SAFETY: Attaching allocated buffer to valid `IMFSample`.
+                    if unsafe { s.AddBuffer(&buf) }.is_err() {
+                        break;
+                    }
+                    Some(s)
+                };
+
+                let mut out_data = MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(sample_opt.take()),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                };
+                let mut status = 0u32;
+                // SAFETY: `out_data` points to valid single-element output buffer array.
+                let res = unsafe {
+                    self.transform
+                        .ProcessOutput(0, std::slice::from_mut(&mut out_data), &mut status)
+                };
+                // SAFETY: Taking ownership back out of `MFT_OUTPUT_DATA_BUFFER` once `ProcessOutput` finishes.
+                let produced_sample = unsafe { ManuallyDrop::take(&mut out_data.pSample) };
+                // SAFETY: Taking ownership of optional event collection returned by `ProcessOutput`.
+                let _events = unsafe { ManuallyDrop::take(&mut out_data.pEvents) };
+
+                if let Err(err) = res {
+                    let _ = err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT;
+                    break;
+                }
+
+                if let Some(sample) = produced_sample
+                    && let Some(pkt) = self.extract_packet(&sample, duration_ticks)
+                {
+                    packets.push(pkt);
+                }
+            }
+            packets
+        }
+
+        fn extract_packet(&mut self, sample: &IMFSample, duration_ticks: u32) -> Option<EncodedVideoPacket> {
+            // SAFETY: Valid output `IMFSample` from `ProcessOutput`.
+            let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
+            let mut ptr: *mut u8 = ptr::null_mut();
+            let mut cur_len = 0u32;
+            // SAFETY: Locking contiguous buffer bytes; paired with `Unlock`.
+            unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.ok()?;
+            if ptr.is_null() || cur_len == 0 {
+                // SAFETY: Unlock on empty buffer.
+                let _ = unsafe { buf.Unlock() };
+                return None;
+            }
+            // SAFETY: `Lock` guarantees `cur_len` readable bytes at `ptr`.
+            let annexb = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) }.to_vec();
+            // SAFETY: Unlock after copying packet bytes.
+            let _ = unsafe { buf.Unlock() };
+
+            // SAFETY: Reading optional presentation timestamp in 100ns units.
+            let pts_100ns = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+            let pts_ticks = (pts_100ns * 9) / 1000;
+            let keyframe = contains_idr_nal(&annexb);
+            let (avcc_data, sps_list, pps_list) = annexb_to_avcc(&annexb);
+            if let Some(s) = sps_list.into_iter().next() {
+                self.sps = s;
+            }
+            if let Some(p) = pps_list.into_iter().next() {
+                self.pps = p;
+            }
+            if avcc_data.is_empty() {
+                return None;
+            }
+            Some(EncodedVideoPacket {
+                avcc_data,
+                keyframe,
+                duration_ticks,
+                pts_ticks,
+            })
+        }
+    }
+
+    impl VideoEncoder for MfH264Encoder {
+        fn encode_yuv(
+            &mut self,
+            yuv: &YuvPlanes,
+            pts_ticks: i64,
+            duration_ticks: u32,
+        ) -> Result<Vec<EncodedVideoPacket>, String> {
+            let y_len = (self.width as usize) * (self.height as usize);
+            self.nv12_buf[..y_len].copy_from_slice(&yuv.y[..y_len]);
+            let uv_dst = &mut self.nv12_buf[y_len..];
+            for i in 0..(y_len / 4) {
+                uv_dst[i * 2] = yuv.u[i];
+                uv_dst[i * 2 + 1] = yuv.v[i];
+            }
+
+            // SAFETY: Creating Media Foundation input sample and buffer.
+            let sample = unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample: {e}"))?;
+            // SAFETY: Allocating NV12 input buffer.
+            let buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }
+                .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+
+            let mut dst_ptr: *mut u8 = ptr::null_mut();
+            // SAFETY: Locking newly created buffer; paired with `Unlock`.
+            unsafe { buf.Lock(&mut dst_ptr, None, None) }.map_err(|e| format!("Lock: {e}"))?;
+            // SAFETY: Buffer allocated with exact `self.nv12_buf.len()` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
+                buf.Unlock().map_err(|e| format!("Unlock: {e}"))?;
+                buf.SetCurrentLength(self.nv12_buf.len() as u32)
+                    .map_err(|e| format!("SetCurrentLength: {e}"))?;
+                sample.AddBuffer(&buf).map_err(|e| format!("AddBuffer: {e}"))?;
+                let pts_100ns = (pts_ticks * 1000) / 9;
+                let dur_100ns = (i64::from(duration_ticks) * 1000) / 9;
+                sample.SetSampleTime(pts_100ns).map_err(|e| format!("SetSampleTime: {e}"))?;
+                sample.SetSampleDuration(dur_100ns).map_err(|e| format!("SetSampleDuration: {e}"))?;
+            }
+
+            // SAFETY: Submitting input sample to configured MFT.
+            if let Err(err) = unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                && err.code() != MF_E_NOTACCEPTING
+            {
+                return Err(format!("MFT ProcessInput: {err}"));
+            }
+
+            Ok(self.drain_output(duration_ticks))
+        }
+
+        fn flush(&mut self, duration_ticks: u32) -> Vec<EncodedVideoPacket> {
+            // SAFETY: Sending end-of-stream and drain commands to valid MFT.
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            }
+            self.drain_output(duration_ticks)
+        }
+
+        fn sps_pps(&self) -> (Vec<u8>, Vec<u8>) {
+            (self.sps.clone(), self.pps.clone())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "mf-h264"
+        }
+    }
+
+    impl Drop for MfH264Encoder {
+        fn drop(&mut self) {
+            if self.com_uninit {
+                // SAFETY: Paired with successful `CoInitializeEx` in `MfH264Encoder::new`.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn configure_mft_types(
+        transform: &IMFTransform,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<(), String> {
+        let frame_size = (u64::from(width) << 32) | u64::from(height);
+        let frame_rate = (u64::from(fps.max(1)) << 32) | 1u64;
+
+        // SAFETY: Creating Media Foundation output media type.
+        let out_type = unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType: {e}"))?;
+        // SAFETY: Setting standard video attributes on output `IMFMediaType`.
+        unsafe {
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
+            out_type
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))
+                .map_err(|e| e.to_string())?;
+            out_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| e.to_string())?;
+            out_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size).map_err(|e| e.to_string())?;
+            out_type.SetUINT64(&MF_MT_FRAME_RATE, frame_rate).map_err(|e| e.to_string())?;
+            let _ = out_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps.max(1));
+            transform.SetOutputType(0, &out_type, 0).map_err(|e| format!("SetOutputType: {e}"))?;
+        }
+
+        // SAFETY: Creating Media Foundation input media type (NV12).
+        let in_type = unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType: {e}"))?;
+        // SAFETY: Setting NV12 attributes on input `IMFMediaType`.
+        unsafe {
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
+            in_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| e.to_string())?;
+            in_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size).map_err(|e| e.to_string())?;
+            in_type.SetUINT64(&MF_MT_FRAME_RATE, frame_rate).map_err(|e| e.to_string())?;
+            transform.SetInputType(0, &in_type, 0).map_err(|e| format!("SetInputType: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn contains_idr_nal(annexb: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i + 4 < annexb.len() {
+            if annexb[i] == 0 && annexb[i + 1] == 0 {
+                let start = if annexb[i + 2] == 1 {
+                    Some(i + 3)
+                } else if annexb[i + 2] == 0 && annexb[i + 3] == 1 && i + 4 < annexb.len() {
+                    Some(i + 4)
+                } else {
+                    None
+                };
+                if let Some(nal_pos) = start && (annexb[nal_pos] & 0x1F) == 5 {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BgraScaler, CraftH264Encoder, VideoEncoder, downscale_bgra_to_rgba};
+
+    #[test]
+    fn scaler_and_craft_h264_encoder_produce_keyframe_and_avcc() {
+        let src_w = 160u32;
+        let src_h = 90u32;
+        let mut bgra = vec![0u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let i = (y * src_w as usize + x) * 4;
+                bgra[i] = ((x * 2) % 255) as u8;
+                bgra[i + 1] = ((y * 2) % 255) as u8;
+                bgra[i + 2] = 200;
+                bgra[i + 3] = 255;
+            }
+        }
+
+        let mut scaler = BgraScaler::default();
+        let yuv = scaler.convert(&bgra, src_w, src_h, 128, 72);
+        assert_eq!(yuv.y.len(), 128 * 72);
+
+        let rgba = downscale_bgra_to_rgba(&bgra, src_w, src_h, 64, 36);
+        assert_eq!(rgba.len(), 64 * 36 * 4);
+        assert_eq!(rgba[0], 200);
+
+        let mut enc = CraftH264Encoder::new(128, 72, 30, 4_000).expect("init craft h264");
+        let mut pkts = enc.encode_yuv(&yuv, 0, 3_000).expect("encode frame 0");
+        pkts.extend(enc.encode_yuv(&yuv, 3_000, 3_000).expect("encode frame 1"));
+        pkts.extend(enc.flush(3_000));
+
+        assert!(!pkts.is_empty());
+        assert!(pkts.iter().any(|p| p.keyframe));
+        let (sps, pps) = enc.sps_pps();
+        assert!(!sps.is_empty());
+        assert!(!pps.is_empty());
+    }
+}

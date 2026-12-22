@@ -1,0 +1,234 @@
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use filmcraft_codecs::Mp4Source;
+use filmcraft_engine::FsServices;
+use filmcraft_engine::Services as _;
+use filmcraft_media::{FrameRequest, MediaSource};
+use filmcraft_time::Tick;
+use image::imageops::FilterType;
+use image::{ImageFormat, RgbaImage};
+
+const MAGIC: &[u8; 4] = b"RFS1";
+pub const DEFAULT_FRAME_COUNT: usize = 16;
+const THUMB_MAX_WIDTH: u32 = 320;
+const THUMB_MAX_HEIGHT: u32 = 180;
+
+/// Decoded filmstrip frames held in memory for instant cursor-scrub previews on Dashboard clip tiles.
+#[derive(Clone)]
+pub struct Filmstrip {
+    pub frames: Vec<FilmstripFrame>,
+}
+
+#[derive(Clone)]
+pub struct FilmstripFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Filmstrip {
+    /// Picks the exact frame for a normalized cursor X position in `0.0..=1.0`.
+    pub fn frame_at(&self, t: f32) -> Option<&FilmstripFrame> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let clamped = t.clamp(0.0, 1.0);
+        let idx = ((clamped * (self.frames.len() - 1) as f32).round() as usize).min(self.frames.len() - 1);
+        Some(&self.frames[idx])
+    }
+}
+
+/// Generates a 16-frame JPEG-packed filmstrip (`filmstrip.bin`) directly from an MP4 video file
+/// in pure Rust so the Dashboard can scrub through every clip on hover with zero external binaries.
+pub fn generate_filmstrip_from_mp4(mp4_path: &Path, out_path: &Path, frame_count: usize) -> Result<Filmstrip, String> {
+    let services = FsServices;
+    let path_str = mp4_path.to_string_lossy();
+    let reader = services
+        .reader(&path_str)
+        .ok_or_else(|| "filesystem reader unavailable".to_string())?
+        .map_err(|e| format!("failed to open {}: {e}", mp4_path.display()))?;
+    let source = Mp4Source::open_reader(&path_str, reader).map_err(|e| format!("failed to probe MP4 {}: {e}", mp4_path.display()))?;
+    let info = source.info().clone();
+    let duration_ticks = info.duration.0.max(1);
+    let count = frame_count.clamp(4, 32);
+
+    let mut frames = Vec::with_capacity(count);
+    let mut encoded_jpegs = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let frac = if count == 1 {
+            0.0
+        } else {
+            i as f64 / (count - 1) as f64
+        };
+        // Avoid requesting the exact last tick where the last frame might already have ended.
+        let tick = Tick(((duration_ticks as f64 * frac * 0.96).round() as i64).clamp(0, duration_ticks - 1));
+        let req = FrameRequest { time: tick, scale: 0.35 };
+        let frame = match source.video_frame(req) {
+            Ok(f) => f,
+            Err(_) => {
+                // Fallback to tick 0 if a late keyframe seek failed.
+                source
+                    .video_frame(FrameRequest { time: Tick::ZERO, scale: 0.35 })
+                    .map_err(|e| format!("failed decoding preview frame: {e}"))?
+            }
+        };
+
+        let raw_rgba = frame.to_rgba8();
+        let img = RgbaImage::from_raw(frame.width, frame.height, raw_rgba)
+            .ok_or_else(|| "invalid decoded RGBA frame size".to_string())?;
+        let (tw, th) = fit_dims(frame.width, frame.height, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
+        let resized = if frame.width != tw || frame.height != th {
+            image::imageops::resize(&img, tw, th, FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgb = image::DynamicImage::ImageRgba8(resized.clone()).to_rgb8();
+        let mut jpeg_buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
+            .map_err(|e| format!("failed encoding thumbnail JPEG: {e}"))?;
+
+        encoded_jpegs.push(jpeg_buf.into_inner());
+        frames.push(FilmstripFrame {
+            width: tw,
+            height: th,
+            rgba: resized.into_raw(),
+        });
+    }
+
+    write_filmstrip_file(out_path, &encoded_jpegs)?;
+    Ok(Filmstrip { frames })
+}
+
+/// Builds a compact filmstrip file directly from captured RGBA frames (used during live capture
+/// so newly clipped videos have instant hover-scrub thumbnails with zero decode overhead!).
+pub fn write_filmstrip_from_rgba_samples(out_path: &Path, samples: &[(u32, u32, Arc<[u8]>)]) -> Result<Filmstrip, String> {
+    let mut frames = Vec::with_capacity(samples.len());
+    let mut encoded_jpegs = Vec::with_capacity(samples.len());
+    for (w, h, rgba) in samples {
+        let Some(img) = RgbaImage::from_raw(*w, *h, rgba.to_vec()) else {
+            continue;
+        };
+        let (tw, th) = fit_dims(*w, *h, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
+        let resized = if *w != tw || *h != th {
+            image::imageops::resize(&img, tw, th, FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgb = image::DynamicImage::ImageRgba8(resized.clone()).to_rgb8();
+        let mut jpeg_buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
+            .map_err(|e| format!("failed encoding thumbnail JPEG: {e}"))?;
+        encoded_jpegs.push(jpeg_buf.into_inner());
+        frames.push(FilmstripFrame {
+            width: tw,
+            height: th,
+            rgba: resized.into_raw(),
+        });
+    }
+    if frames.is_empty() {
+        return Err("no valid samples for filmstrip".into());
+    }
+    write_filmstrip_file(out_path, &encoded_jpegs)?;
+    Ok(Filmstrip { frames })
+}
+
+fn write_filmstrip_file(out_path: &Path, jpegs: &[Vec<u8>]) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp = out_path.with_extension("bin.tmp");
+    let file = File::create(&tmp).map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    let mut w = BufWriter::new(file);
+    w.write_all(MAGIC).map_err(|e| e.to_string())?;
+    w.write_all(&(jpegs.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    for jpeg in jpegs {
+        w.write_all(&(jpeg.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(jpeg).map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    drop(w);
+    std::fs::rename(&tmp, out_path).map_err(|e| format!("failed to write {}: {e}", out_path.display()))
+}
+
+/// Loads a cached `filmstrip.bin` from disk into RGBA frames for dashboard tile scrubbing.
+pub fn load_filmstrip(path: &Path) -> Result<Filmstrip, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != MAGIC {
+        return Err("invalid filmstrip magic".into());
+    }
+    let mut count_bytes = [0u8; 4];
+    r.read_exact(&mut count_bytes).map_err(|e| e.to_string())?;
+    let count = u32::from_le_bytes(count_bytes).min(64) as usize;
+
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut len_bytes = [0u8; 4];
+        r.read_exact(&mut len_bytes).map_err(|e| e.to_string())?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        if len == 0 || len > 8 * 1024 * 1024 {
+            return Err("invalid thumbnail frame length".into());
+        }
+        let mut jpeg = vec![0u8; len];
+        r.read_exact(&mut jpeg).map_err(|e| e.to_string())?;
+        let img = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+            .map_err(|e| format!("failed decoding filmstrip JPEG: {e}"))?
+            .to_rgba8();
+        let (width, height) = img.dimensions();
+        frames.push(FilmstripFrame {
+            width,
+            height,
+            rgba: img.into_raw(),
+        });
+    }
+    Ok(Filmstrip { frames })
+}
+
+fn fit_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let scale = (max_w as f32 / sw).min(max_h as f32 / sh).min(1.0);
+    let w = ((sw * scale).round() as u32).max(2);
+    let h = ((sh * scale).round() as u32).max(2);
+    (w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_rgba_samples_and_scrubs_across_frames() {
+        let dir = std::env::temp_dir().join(format!("replayo_fs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("filmstrip.bin");
+
+        let mut samples = Vec::new();
+        for i in 0..8u8 {
+            let mut rgba = vec![0u8; 64 * 36 * 4];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = i * 30;
+                px[1] = 100;
+                px[2] = 200;
+                px[3] = 255;
+            }
+            samples.push((64, 36, Arc::from(rgba)));
+        }
+
+        let written = write_filmstrip_from_rgba_samples(&path, &samples).unwrap();
+        assert_eq!(written.frames.len(), 8);
+        let loaded = load_filmstrip(&path).unwrap();
+        assert_eq!(loaded.frames.len(), 8);
+        assert!(loaded.frame_at(0.0).unwrap().rgba[0] < loaded.frame_at(1.0).unwrap().rgba[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

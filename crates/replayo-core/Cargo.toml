@@ -1,0 +1,30 @@
+[package]
+name = "replayo-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core models, settings, game detection rules, clip library, WAV/MP4 muxing, filmstrip extraction, and FilmCraft multi-track bundle integration for Replayo."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+craft-audio = { workspace = true }
+dirs = { workspace = true }
+filmcraft-codecs = { workspace = true }
+filmcraft-engine = { workspace = true }
+filmcraft-frame = { workspace = true }
+filmcraft-isobmff = { workspace = true }
+filmcraft-media = { workspace = true }
+filmcraft-project = { workspace = true }
+filmcraft-time = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+craft-video = { workspace = true }

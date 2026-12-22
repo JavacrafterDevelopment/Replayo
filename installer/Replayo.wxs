@@ -1,0 +1,69 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Replayo"
+      Manufacturer="JavacrafterDevelopment"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="9c4f7a38-8d2e-4f19-a8b3-7d5e2b14c0f9"
+      Scope="perMachine">
+
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of Replayo is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="ReplayoAppIcon.exe" SourceFile="$(var.RepoRoot)\assets\replayo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ReplayoAppIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/JavacrafterDevelopment/Replayo" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="Replayo">
+        <Component Id="MainExecutable" Bitness="always64" Guid="27d6d5ab-5a12-4c8d-b2d1-c645a9e13a10">
+          <File Id="ReplayoExe" Source="$(var.StageDir)\Replayo.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="LegalFiles" Bitness="always64" Guid="40b84fe1-7288-460a-a2d2-8a4f2ce11b02">
+          <File Id="LicenseMitFile" Source="$(var.RepoRoot)\vendor\filmcraft\LICENSE-MIT" KeyPath="yes" />
+          <File Id="LicenseApacheFile" Source="$(var.RepoRoot)\vendor\filmcraft\LICENSE-APACHE" />
+          <File Id="AttributionFile" Source="$(var.RepoRoot)\vendor\filmcraft\ATTRIBUTION.md" />
+          <File Id="NoticeFile" Source="$(var.RepoRoot)\vendor\filmcraft\NOTICE" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Replayo">
+        <Component Id="StartMenuShortcutComponent" Guid="71a2f844-1e9c-4fa1-91f7-9eb23cc5f011">
+          <Shortcut
+              Id="StartMenuReplayoShortcut"
+              Name="Replayo"
+              Description="Game clipping and multi-track recording studio"
+              Target="[#ReplayoExe]"
+              WorkingDirectory="INSTALLFOLDER"
+              Icon="ReplayoAppIcon.exe" />
+          <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\JavacrafterDevelopment\Replayo" Name="start_menu" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="66e2cd58-0a9b-419c-a224-5c48c7a3de90">
+        <Shortcut
+            Id="DesktopReplayoShortcut"
+            Name="Replayo"
+            Description="Game clipping and multi-track recording studio"
+            Target="[#ReplayoExe]"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="ReplayoAppIcon.exe" />
+        <RegistryValue Root="HKCU" Key="Software\JavacrafterDevelopment\Replayo" Name="desktop_shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="Replayo" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="LegalFiles" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+  </Package>
+</Wix>

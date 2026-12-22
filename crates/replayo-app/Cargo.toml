@@ -1,0 +1,40 @@
+[package]
+name = "replayo-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Replayo — Windows game clipping and recording desktop application with separated multi-track audio and bundled FilmCraft editor."
+build = "build.rs"
+
+[[bin]]
+name = "Replayo"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true, features = ["clock"] }
+cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
+craft = { workspace = true, features = ["ui-app", "dialogs", "gpu-startup", "platform-clipboard-system", "font-catalog"] }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11"] }
+egui = { workspace = true }
+filmcraft-engine = { workspace = true }
+filmcraft-export = { workspace = true }
+filmcraft-format = { workspace = true }
+filmcraft-gpu = { workspace = true }
+filmcraft-platform = { workspace = true }
+filmcraft-project = { workspace = true }
+filmcraft-render = { workspace = true }
+filmcraft-time = { workspace = true }
+filmcraft-ui-egui = { workspace = true }
+log = { workspace = true }
+replayo-capture = { workspace = true }
+replayo-core = { workspace = true }
+replayo-updater = { workspace = true }
+rfd = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
