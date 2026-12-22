@@ -74,7 +74,7 @@ jobs:
           Write-Host "Resolved release: version=$version tag=$tag channel=$channel"
 
       - name: Run Replayo unit tests
-        run: cargo test -p replayo-core -p replayo-capture -p replayo-updater --locked
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p replayo-core -p replayo-capture -p replayo-updater
 
       - name: Build Replayo.exe (x86_64-pc-windows-msvc release)
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p replayo-app --bin Replayo
@@ -94,16 +94,6 @@ jobs:
             -StageDir "dist/portable-stage" `
             -OutDir "dist" `
             -Version "${{ steps.meta.outputs.version }}"
-
-      - name: Upload workflow build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Replayo-windows-x64-v${{ steps.meta.outputs.version }}
-          path: |
-            dist/Replayo-windows-x64.zip
-            dist/Replayo-windows-x64.zip.sha256
-            dist/Replayo-${{ steps.meta.outputs.version }}-x64.msi
-            dist/Replayo-${{ steps.meta.outputs.version }}-x64.msi.sha256
 
       - name: Ensure release git tag exists
         shell: pwsh
