@@ -1,16 +1,13 @@
-//! Live Capture Studio: active game detection, target window override, rolling buffer gauge,
-//! plain full-session recording toggle, and live 4-track audio isolation mixer.
+//! Live Capture Studio: anti-cheat-safe game detection, target window override, rolling buffer
+//! gauge, plain full-session recording toggle, and live multi-track audio mixer that only lists
+//! external apps (such as open games or Discord) when they are actually running on your PC.
 
-use egui::{Button, Color32, CornerRadius, RichText, ScrollArea, Slider, Ui};
+use egui::{Button, Color32, CornerRadius, RichText, ScrollArea, Slider, Stroke, Ui};
 use replayo_capture::CaptureStatus;
 use replayo_capture::game_detect::RunningWindow;
 use replayo_core::settings::ReplayoSettings;
 
-use crate::theme::{
-    ACCENT_AMBER, ACCENT_CRIMSON, ACCENT_CYAN, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_VIOLET,
-    BG_CARD_ALT, BG_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
-    format_duration, meter_bar, pill_badge,
-};
+use crate::theme::{card_frame, format_duration, meter_bar, palette, pill_badge};
 
 pub enum StudioAction {
     SaveClip,
@@ -36,12 +33,14 @@ pub fn show_capture_studio(
 ) -> Option<StudioAction> {
     let mut action = None;
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.columns(2, |cols| {
-            show_target_and_buffer_col(&mut cols[0], studio, settings, status, &mut action);
-            show_audio_isolation_col(&mut cols[1], studio, settings, status, &mut action);
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.columns(2, |cols| {
+                show_target_and_buffer_col(&mut cols[0], studio, settings, status, &mut action);
+                show_audio_isolation_col(&mut cols[1], studio, settings, status, &mut action);
+            });
         });
-    });
 
     action
 }
@@ -53,13 +52,15 @@ fn show_target_and_buffer_col(
     status: &CaptureStatus,
     action: &mut Option<StudioAction>,
 ) {
-    card_frame().show(ui, |ui| {
+    let pal = palette(ui.ctx());
+
+    card_frame(ui.ctx()).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Game Detection & Capture Target")
                     .size(15.5)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(pal.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 pill_badge(
@@ -69,31 +70,44 @@ fn show_target_and_buffer_col(
                     } else {
                         &status.encoder_backend
                     },
-                    ACCENT_CYAN,
+                    pal.accent_cyan,
                 );
+                pill_badge(ui, "ANTI-CHEAT SAFE", pal.accent_green);
             });
         });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Uses pure OS display capture (DXGI), WASAPI audio, and RegisterHotKey — zero DLL injection, zero hooks, and zero OpenProcess on games (safe with BattlEye, EA Anticheat, EAC & Vanguard).")
+                .size(11.0)
+                .color(pal.text_muted),
+        );
         ui.add_space(8.0);
 
         if let Some(game) = &status.detected_game {
             ui.horizontal(|ui| {
-                pill_badge(ui, "AUTO DETECTED", ACCENT_GREEN);
-                ui.label(RichText::new(&game.name).strong().color(TEXT_PRIMARY));
+                pill_badge(ui, "OPEN GAME", pal.accent_green);
+                ui.label(RichText::new(&game.name).strong().color(pal.text_primary));
                 ui.label(
-                    RichText::new(format!("({} • PID {})", game.exe_name, game.pid)).color(TEXT_MUTED),
+                    RichText::new(format!("({} • PID {})", game.exe_name, game.pid))
+                        .color(pal.text_muted),
                 );
             });
         } else {
             ui.horizontal(|ui| {
-                pill_badge(ui, "NO GAME", ACCENT_AMBER);
+                pill_badge(ui, "DESKTOP", pal.accent_amber);
                 ui.label(
-                    RichText::new("Capturing active display automatically").color(TEXT_SECONDARY),
+                    RichText::new("No game currently open — capturing active display")
+                        .color(pal.text_secondary),
                 );
             });
         }
 
         ui.add_space(10.0);
-        ui.label(RichText::new("Manual Window / Target Override").size(12.0).color(TEXT_SECONDARY));
+        ui.label(
+            RichText::new("Manual Window / Target Override (open windows)")
+                .size(12.0)
+                .color(pal.text_secondary),
+        );
         ui.horizontal(|ui| {
             let current_override = status
                 .target_override
@@ -101,7 +115,7 @@ fn show_target_and_buffer_col(
                 .map(|o| format!("{} ({})", o.title, o.exe_name))
                 .unwrap_or_else(|| "Auto (Follow Open Game / Display)".to_owned());
             egui::ComboBox::from_id_salt("studio_target_override")
-                .width(ui.available_width() - 95.0)
+                .width((ui.available_width() - 95.0).max(120.0))
                 .selected_text(current_override)
                 .show_ui(ui, |ui| {
                     if ui
@@ -123,7 +137,12 @@ fn show_target_and_buffer_col(
                     }
                 });
             if ui
-                .add(Button::new("Scan").fill(BG_CARD_ALT).corner_radius(CornerRadius::same(6)))
+                .add(
+                    Button::new(RichText::new("Scan").color(pal.text_primary))
+                        .fill(pal.bg_card_alt)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(6)),
+                )
                 .clicked()
             {
                 *action = Some(StudioAction::RefreshWindows);
@@ -133,12 +152,12 @@ fn show_target_and_buffer_col(
 
     ui.add_space(12.0);
 
-    card_frame().show(ui, |ui| {
+    card_frame(ui.ctx()).show(ui, |ui| {
         ui.label(
             RichText::new("Instant Replay Buffer & Plain Recording")
                 .size(15.5)
                 .strong()
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
         );
         ui.add_space(8.0);
 
@@ -152,7 +171,7 @@ fn show_target_and_buffer_col(
                     "Rolling Buffer: {:.1}s / {}s",
                     status.buffer_secs, status.target_buffer_secs
                 ))
-                .color(TEXT_PRIMARY),
+                .color(pal.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_lbl = if is_buffering {
@@ -161,17 +180,22 @@ fn show_target_and_buffer_col(
                     "Enable Buffer"
                 };
                 if ui
-                    .add(Button::new(toggle_lbl).fill(BG_ELEVATED).corner_radius(CornerRadius::same(6)))
+                    .add(
+                        Button::new(RichText::new(toggle_lbl).color(pal.text_primary))
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0, pal.border_subtle))
+                            .corner_radius(CornerRadius::same(6)),
+                    )
                     .clicked()
                 {
                     *action = Some(StudioAction::ToggleReplayBuffer(!is_buffering));
                 }
             });
         });
-        ui.add(egui::ProgressBar::new(fill_frac).fill(ACCENT_VIOLET));
+        ui.add(egui::ProgressBar::new(fill_frac).fill(pal.accent_violet));
 
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let clip_btn = Button::new(
                 RichText::new(format!(
                     "Clip Last {}s ({})",
@@ -180,7 +204,7 @@ fn show_target_and_buffer_col(
                 .strong()
                 .color(Color32::WHITE),
             )
-            .fill(ACCENT_VIOLET)
+            .fill(pal.accent_violet)
             .corner_radius(CornerRadius::same(7));
             if ui.add(clip_btn).clicked() {
                 *action = Some(StudioAction::SaveClip);
@@ -189,14 +213,21 @@ fn show_target_and_buffer_col(
             let is_rec = matches!(status.mode, replayo_capture::CaptureMode::PlainRecording);
             let rec_btn = Button::new(
                 RichText::new(if is_rec {
-                    format!("Stop Full Recording ({})", format_duration(status.recording_secs))
+                    format!(
+                        "Stop Full Recording ({})",
+                        format_duration(status.recording_secs)
+                    )
                 } else {
                     format!("Start Full Recording ({})", settings.capture.record_hotkey)
                 })
                 .strong()
                 .color(Color32::WHITE),
             )
-            .fill(if is_rec { ACCENT_CRIMSON } else { ACCENT_GREEN })
+            .fill(if is_rec {
+                pal.accent_crimson
+            } else {
+                pal.accent_green
+            })
             .corner_radius(CornerRadius::same(7));
             if ui.add(rec_btn).clicked() {
                 *action = Some(StudioAction::ToggleRecording);
@@ -212,11 +243,15 @@ fn show_target_and_buffer_col(
                 settings.capture.video_bitrate_mbps
             ))
             .size(11.5)
-            .color(TEXT_MUTED),
+            .color(pal.text_muted),
         );
         if let Some(err) = &status.last_error {
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("Capture note: {err}")).size(11.5).color(ACCENT_AMBER));
+            ui.label(
+                RichText::new(format!("Capture note: {err}"))
+                    .size(11.5)
+                    .color(pal.accent_amber),
+            );
         }
     });
 }
@@ -228,61 +263,93 @@ fn show_audio_isolation_col(
     status: &CaptureStatus,
     action: &mut Option<StudioAction>,
 ) {
-    card_frame().show(ui, |ui| {
+    let pal = palette(ui.ctx());
+
+    card_frame(ui.ctx()).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Separated Multi-Track Audio (FilmCraft A1-A4)")
+                RichText::new("Active Audio Tracks")
                     .size(15.5)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(pal.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pill_badge(ui, "WASAPI ISOLATED", ACCENT_GREEN);
+                pill_badge(ui, "WASAPI ISOLATED", pal.accent_green);
             });
         });
         ui.label(
-            RichText::new("Every clip stores isolated WAV stems alongside your MP4 so you can adjust or mute Game, Discord, Music, and Mic independently inside FilmCraft.")
+            RichText::new("Only currently open apps appear below. Each active source is saved as an isolated WAV stem for FilmCraft.")
                 .size(11.5)
-                .color(TEXT_SECONDARY),
+                .color(pal.text_secondary),
         );
         ui.add_space(10.0);
 
         let mut changed = false;
 
-        changed |= draw_stem_row(
-            ui,
-            "A1  Game Audio",
-            if status.detected_game.is_some() {
-                "Isolated to open game PID tree"
+        // Only list Game Audio when a game or target window is actually open.
+        if let Some(game) = &status.detected_game {
+            let title = format!("A1  {} (Game)", game.name);
+            let sub = format!("Isolated to {} (PID {})", game.exe_name, game.pid);
+            changed |= draw_stem_row(
+                ui,
+                &title,
+                &sub,
+                pal.accent_cyan,
+                status.audio_meters[0],
+                &mut settings.audio.separate_game_audio,
+                &mut settings.audio.game_gain_db,
+            );
+        } else if let Some(ov) = &status.target_override {
+            let label = if ov.title.trim().is_empty() {
+                ov.exe_name.as_str()
             } else {
-                "Standby until a game is detected or locked"
-            },
-            ACCENT_CYAN,
-            status.audio_meters[0],
-            &mut settings.audio.separate_game_audio,
-            &mut settings.audio.game_gain_db,
-        );
+                ov.title.as_str()
+            };
+            let title = format!("A1  {label}");
+            let sub = format!("Locked window audio ({} • PID {})", ov.exe_name, ov.pid);
+            changed |= draw_stem_row(
+                ui,
+                &title,
+                &sub,
+                pal.accent_cyan,
+                status.audio_meters[0],
+                &mut settings.audio.separate_game_audio,
+                &mut settings.audio.game_gain_db,
+            );
+        }
 
-        let discord_sub = if let Some(dpid) = status.discord_pid {
-            format!("Discord voice isolated (PID {dpid})")
-        } else {
-            "Waiting for Discord.exe process tree".to_owned()
+        // Only list Discord / voice chat when a voice app is ACTUALLY OPEN on the computer.
+        if let Some(voice_app) = status.open_voice_apps.first() {
+            let title = format!("A2  {} (Voice Chat)", voice_app.name);
+            let sub = format!(
+                "Detected open ({} • PID {}) — isolated to track A2",
+                voice_app.exe_name, voice_app.pid
+            );
+            changed |= draw_stem_row(
+                ui,
+                &title,
+                &sub,
+                pal.accent_discord,
+                status.audio_meters[1],
+                &mut settings.audio.separate_discord_audio,
+                &mut settings.audio.discord_gain_db,
+            );
+        }
+
+        let other_sub = match (
+            status.detected_game.is_some() || status.target_override.is_some(),
+            !status.open_voice_apps.is_empty(),
+        ) {
+            (true, true) => "Desktop & browser audio excluding active game and voice chat",
+            (true, false) => "Desktop & browser audio excluding active game",
+            (false, true) => "Desktop & browser audio excluding open voice chat",
+            (false, false) => "Desktop, browser, and system audio",
         };
         changed |= draw_stem_row(
             ui,
-            "A2  Discord / Voice Chat",
-            &discord_sub,
-            ACCENT_DISCORD,
-            status.audio_meters[1],
-            &mut settings.audio.separate_discord_audio,
-            &mut settings.audio.discord_gain_db,
-        );
-
-        changed |= draw_stem_row(
-            ui,
-            "A3  Other System Audio",
-            "Browser, Spotify, & desktop audio excluding Game & Discord",
-            ACCENT_AMBER,
+            "A3  System Audio",
+            other_sub,
+            pal.accent_amber,
             status.audio_meters[2],
             &mut settings.audio.separate_other_audio,
             &mut settings.audio.other_gain_db,
@@ -296,22 +363,47 @@ fn show_audio_isolation_col(
             } else {
                 "Dedicated voiceover stem"
             },
-            ACCENT_GREEN,
+            pal.accent_green,
             status.audio_meters[3],
             &mut settings.audio.capture_microphone,
             &mut settings.audio.mic_gain_db,
         );
 
+        if status.detected_game.is_none()
+            && status.target_override.is_none()
+            && status.open_voice_apps.is_empty()
+        {
+            ui.label(
+                RichText::new(
+                    "Open a game or voice app (e.g. Discord) and its isolated track will appear here automatically.",
+                )
+                .size(11.0)
+                .italics()
+                .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+        }
+
         ui.horizontal(|ui| {
-            let mute_lbl = if status.mic_muted { "Unmute Mic" } else { "Mute Mic" };
+            let mute_lbl = if status.mic_muted {
+                "Unmute Mic"
+            } else {
+                "Mute Mic"
+            };
+            let mute_text_col = if status.mic_muted {
+                Color32::WHITE
+            } else {
+                pal.text_primary
+            };
             if ui
                 .add(
-                    Button::new(mute_lbl)
+                    Button::new(RichText::new(mute_lbl).color(mute_text_col))
                         .fill(if status.mic_muted {
-                            ACCENT_CRIMSON
+                            pal.accent_crimson
                         } else {
-                            BG_ELEVATED
+                            pal.bg_elevated
                         })
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
                         .corner_radius(CornerRadius::same(6)),
                 )
                 .clicked()
@@ -362,9 +454,11 @@ fn draw_stem_row(
     enabled: &mut bool,
     gain_db: &mut f32,
 ) -> bool {
+    let pal = palette(ui.ctx());
     let mut changed = false;
     egui::Frame::new()
-        .fill(BG_CARD_ALT)
+        .fill(pal.bg_card_alt)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -373,8 +467,8 @@ fn draw_stem_row(
                     changed = true;
                 }
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(title).strong().color(TEXT_PRIMARY));
-                    ui.label(RichText::new(subtitle).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(title).strong().color(pal.text_primary));
+                    ui.label(RichText::new(subtitle).size(11.0).color(pal.text_muted));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui

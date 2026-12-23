@@ -1,5 +1,6 @@
-//! Medal.tv-inspired Clip & Recording Dashboard with cursor left-to-right hover-to-scrub
-//! filmstrip preview, instant filtering, favorites, rename/delete, and one-click FilmCraft opening.
+//! Clip & Recording Dashboard rendered as a responsive grid of hover-to-scrub clip boxes
+//! with instant filtering, favorites, rename/delete, adaptive Light/Dark/System theme,
+//! and one-click FilmCraft opening.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -7,18 +8,16 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 use egui::{
-    Align2, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Margin, Pos2, Rect,
+    Align2, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Label, Margin, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use replayo_capture::CaptureStatus;
-use replayo_core::filmstrip::{DEFAULT_FRAME_COUNT, Filmstrip, generate_filmstrip_from_mp4, load_filmstrip};
+use replayo_core::filmstrip::{
+    DEFAULT_FRAME_COUNT, Filmstrip, generate_filmstrip_from_mp4, load_filmstrip,
+};
 use replayo_core::library::{AudioStemKind, ClipEntry, ClipKind, ClipLibrary, ClipSort};
 
-use crate::theme::{
-    ACCENT_AMBER, ACCENT_CRIMSON, ACCENT_CYAN, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_VIOLET,
-    BG_CARD, BG_CARD_ALT, BG_ELEVATED, BG_VOID, BORDER_BRIGHT, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, card_frame, format_duration, pill_badge,
-};
+use crate::theme::{card_frame, format_duration, palette, pill_badge};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTab {
@@ -190,33 +189,50 @@ pub fn show_dashboard(
         return action;
     }
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let avail = ui.available_width();
-        let cols = if avail >= 1220.0 {
-            3
-        } else if avail >= 740.0 {
-            2
-        } else {
-            1
-        };
-        let spacing = 14.0;
-        let card_w = ((avail - spacing * ((cols - 1) as f32)) / (cols as f32)).max(280.0);
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail = ui.available_width().max(240.0);
+            let spacing = 14.0;
+            let target_box_w = 270.0;
+            let cols =
+                (((avail + spacing) / (target_box_w + spacing)).floor() as usize).clamp(1, 5);
+            let card_w = ((avail - spacing * ((cols - 1) as f32)) / (cols as f32))
+                .floor()
+                .max(220.0);
 
-        for row in clips.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                for (col_idx, clip) in row.iter().enumerate() {
-                    if col_idx > 0 {
-                        ui.add_space(spacing);
+            for row in clips.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for clip in row {
+                        state.ensure_strip_requested(clip);
+                        show_clip_box(ui, state, clip, card_w, &mut action);
                     }
-                    state.ensure_strip_requested(clip);
-                    show_clip_tile(ui, state, clip, card_w, &mut action);
-                }
-            });
-            ui.add_space(spacing);
-        }
-    });
+                });
+                ui.add_space(spacing);
+            }
+        });
 
     action
+}
+
+fn active_tracks_summary(status: &CaptureStatus) -> String {
+    let mut tracks: Vec<String> = Vec::new();
+    if let Some(game) = &status.detected_game {
+        tracks.push(game.name.clone());
+    } else if let Some(ov) = &status.target_override {
+        tracks.push(if ov.title.trim().is_empty() {
+            ov.exe_name.clone()
+        } else {
+            ov.title.clone()
+        });
+    }
+    if let Some(voice) = status.open_voice_apps.first() {
+        tracks.push(voice.name.clone());
+    }
+    tracks.push("System Audio".to_owned());
+    tracks.push("Mic".to_owned());
+    tracks.join(" • ")
 }
 
 fn show_active_game_hero(
@@ -224,59 +240,86 @@ fn show_active_game_hero(
     status: &CaptureStatus,
     action: &mut Option<DashboardAction>,
 ) {
+    let pal = palette(ui.ctx());
+    let active_tracks = active_tracks_summary(status);
+
     Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .fill(pal.bg_card)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let (badge_txt, dot_col, game_title, sub_txt) = if let Some(ov) = &status.target_override {
-                    (
-                        "LOCKED TARGET",
-                        ACCENT_CYAN,
-                        if ov.title.trim().is_empty() { ov.exe_name.clone() } else { ov.title.clone() },
-                        format!("{} • Hover any tile below left-to-right to scrub before editing", ov.exe_name),
-                    )
-                } else if let Some(game) = &status.detected_game {
-                    (
-                        "GAME DETECTED",
-                        ACCENT_GREEN,
-                        game.name.clone(),
-                        format!(
-                            "{} (PID {}) • Separated stems: Game / Discord / Other / Mic",
-                            game.exe_name, game.pid
-                        ),
-                    )
-                } else {
-                    (
-                        "STANDBY CAPTURE",
-                        ACCENT_AMBER,
-                        "No game open — Desktop buffer active".to_owned(),
-                        "Launch any game to auto-tag clips and isolate Game vs Discord audio".to_owned(),
-                    )
-                };
+                let (badge_txt, dot_col, game_title, sub_txt) =
+                    if let Some(ov) = &status.target_override {
+                        (
+                            "LOCKED TARGET",
+                            pal.accent_cyan,
+                            if ov.title.trim().is_empty() {
+                                ov.exe_name.clone()
+                            } else {
+                                ov.title.clone()
+                            },
+                            format!("{} • Active tracks: {active_tracks}", ov.exe_name),
+                        )
+                    } else if let Some(game) = &status.detected_game {
+                        (
+                            "GAME DETECTED",
+                            pal.accent_green,
+                            game.name.clone(),
+                            format!(
+                                "{} (PID {}) • Active tracks: {active_tracks}",
+                                game.exe_name, game.pid
+                            ),
+                        )
+                    } else {
+                        (
+                            "STANDBY CAPTURE",
+                            pal.accent_amber,
+                            "No game open — Desktop buffer active".to_owned(),
+                            format!(
+                                "Anti-cheat safe capture • Active tracks: {active_tracks}"
+                            ),
+                        )
+                    };
 
                 pill_badge(ui, badge_txt, dot_col);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(game_title).size(15.0).strong().color(TEXT_PRIMARY));
-                    ui.label(RichText::new(sub_txt).size(11.5).color(TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new(game_title)
+                            .size(15.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(sub_txt)
+                            .size(11.5)
+                            .color(pal.text_secondary),
+                    );
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let is_rec = status.recording_secs > 0.0
                         || matches!(status.mode, replayo_capture::CaptureMode::PlainRecording);
                     let rec_label = if is_rec {
-                        format!("Stop Recording ({})", format_duration(status.recording_secs))
+                        format!(
+                            "Stop Recording ({})",
+                            format_duration(status.recording_secs)
+                        )
                     } else {
                         "Record Session".to_owned()
                     };
-                    let rec_fill = if is_rec { ACCENT_CRIMSON } else { BG_ELEVATED };
+                    let (rec_fill, rec_text) = if is_rec {
+                        (pal.accent_crimson, Color32::WHITE)
+                    } else {
+                        (pal.bg_elevated, pal.text_primary)
+                    };
                     if ui
                         .add(
-                            Button::new(RichText::new(rec_label).strong().color(Color32::WHITE))
+                            Button::new(RichText::new(rec_label).strong().color(rec_text))
                                 .fill(rec_fill)
+                                .stroke(Stroke::new(1.0, pal.border_subtle))
                                 .corner_radius(CornerRadius::same(7)),
                         )
                         .clicked()
@@ -288,7 +331,7 @@ fn show_active_game_hero(
                     if ui
                         .add(
                             Button::new(RichText::new(clip_label).strong().color(Color32::WHITE))
-                                .fill(ACCENT_VIOLET)
+                                .fill(pal.accent_violet)
                                 .corner_radius(CornerRadius::same(7)),
                         )
                         .clicked()
@@ -298,9 +341,12 @@ fn show_active_game_hero(
 
                     if ui
                         .add(
-                            Button::new(RichText::new("Audio & Target").color(TEXT_SECONDARY))
-                                .fill(BG_CARD_ALT)
-                                .corner_radius(CornerRadius::same(7)),
+                            Button::new(
+                                RichText::new("Audio & Target").color(pal.text_secondary),
+                            )
+                            .fill(pal.bg_card_alt)
+                            .stroke(Stroke::new(1.0, pal.border_subtle))
+                            .corner_radius(CornerRadius::same(7)),
                         )
                         .clicked()
                     {
@@ -317,6 +363,8 @@ fn show_filter_toolbar(
     library: &ClipLibrary,
     action: &mut Option<DashboardAction>,
 ) {
+    let pal = palette(ui.ctx());
+
     ui.horizontal_wrapped(|ui| {
         for (tab, label) in [
             (FilterTab::All, "All Media"),
@@ -329,10 +377,25 @@ fn show_filter_toolbar(
                 RichText::new(label)
                     .size(12.5)
                     .strong()
-                    .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
+                    .color(if active {
+                        Color32::WHITE
+                    } else {
+                        pal.text_secondary
+                    }),
             )
-            .fill(if active { ACCENT_VIOLET } else { BG_CARD })
-            .stroke(Stroke::new(1.0, if active { ACCENT_VIOLET } else { BORDER_SUBTLE }))
+            .fill(if active {
+                pal.accent_violet
+            } else {
+                pal.bg_card
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if active {
+                    pal.accent_violet
+                } else {
+                    pal.border_subtle
+                },
+            ))
             .corner_radius(CornerRadius::same(7));
             if ui.add(btn).clicked() {
                 state.filter_tab = tab;
@@ -376,8 +439,9 @@ fn show_filter_toolbar(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(
-                    Button::new(RichText::new("Refresh").color(TEXT_SECONDARY))
-                        .fill(BG_CARD)
+                    Button::new(RichText::new("Refresh").color(pal.text_secondary))
+                        .fill(pal.bg_card)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
                         .corner_radius(CornerRadius::same(7)),
                 )
                 .clicked()
@@ -393,35 +457,49 @@ fn show_filter_toolbar(
     });
 }
 
-fn show_clip_tile(
+/// Renders a single uniform-width clip box strictly constrained to `card_w` so multiple
+/// clip boxes sit cleanly side-by-side in a responsive multi-column grid.
+fn show_clip_box(
     ui: &mut Ui,
     state: &mut DashboardState,
     clip: &ClipEntry,
     card_w: f32,
     action: &mut Option<DashboardAction>,
 ) {
-    let preview_h = (card_w * 9.0 / 16.0).round();
+    let pal = palette(ui.ctx());
+    let inner_w = (card_w - 20.0).max(160.0);
+    let thumb_h = (inner_w * 9.0 / 16.0).round().max(115.0);
+    let box_h = thumb_h + 132.0;
 
-    Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(card_w - 20.0);
-            let inner_w = ui.available_width();
-            let thumb_h = (inner_w * (preview_h / card_w)).round().max(140.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, box_h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_min_width(card_w);
+            ui.set_max_width(card_w);
 
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(inner_w, thumb_h), Sense::click());
-            draw_scrub_preview(ui, rect, &resp, state.textures.get(&clip.id), clip);
+            Frame::new()
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.0, pal.border_subtle))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
 
-            if resp.clicked() {
-                *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
-            }
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, thumb_h), Sense::click());
+                    draw_scrub_preview(ui, rect, &resp, state.textures.get(&clip.id), clip);
 
-            ui.add_space(8.0);
-            show_tile_metadata(ui, state, clip, action);
-        });
+                    if resp.clicked() {
+                        *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
+                    }
+
+                    ui.add_space(8.0);
+                    show_tile_metadata(ui, state, clip, inner_w, action);
+                });
+        },
+    );
 }
 
 fn draw_scrub_preview(
@@ -431,9 +509,10 @@ fn draw_scrub_preview(
     textures: Option<&Vec<TextureHandle>>,
     clip: &ClipEntry,
 ) {
+    let pal = palette(ui.ctx());
     let painter = ui.painter_at(rect);
     let rounding = CornerRadius::same(8);
-    painter.rect_filled(rect, rounding, BG_VOID);
+    painter.rect_filled(rect, rounding, pal.media_backdrop);
 
     let hover_t = resp
         .hover_pos()
@@ -457,14 +536,17 @@ fn draw_scrub_preview(
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            format!("{}\nExtracting video preview...", clip.game_name),
-            FontId::proportional(13.0),
-            TEXT_MUTED,
+            format!("{}\nExtracting preview...", clip.game_name),
+            FontId::proportional(12.5),
+            Color32::from_rgb(165, 177, 200),
         );
     }
 
-    // Border & subtle hover glow
-    let border_col = if hover_t.is_some() { ACCENT_CYAN } else { BORDER_SUBTLE };
+    let border_col = if hover_t.is_some() {
+        pal.accent_cyan
+    } else {
+        pal.border_subtle
+    };
     painter.rect_stroke(
         rect,
         rounding,
@@ -472,39 +554,47 @@ fn draw_scrub_preview(
         egui::StrokeKind::Inside,
     );
 
-    // Top-left badge (KIND or SCRUBBING)
-    let (badge_lbl, badge_bg) = if hover_t.is_some() {
-        ("SCRUBBING", ACCENT_CYAN)
+    // Top-left badge (dark translucent overlay so it stays legible over any game frame)
+    let (badge_lbl, badge_col) = if hover_t.is_some() {
+        ("SCRUBBING", Color32::from_rgb(34, 211, 238))
     } else {
         match clip.kind {
-            ClipKind::Clip => ("CLIP", ACCENT_AMBER),
-            ClipKind::Recording => ("RECORDING", ACCENT_CRIMSON),
+            ClipKind::Clip => ("CLIP", Color32::from_rgb(245, 158, 11)),
+            ClipKind::Recording => ("RECORDING", Color32::from_rgb(244, 63, 94)),
         }
     };
-    let badge_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(78.0, 20.0));
-    painter.rect_filled(badge_rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(10, 12, 18, 205));
+    let badge_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(76.0, 20.0));
+    painter.rect_filled(
+        badge_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(10, 12, 18, 210),
+    );
     painter.text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
         badge_lbl,
-        FontId::proportional(10.5),
-        badge_bg,
+        FontId::proportional(10.0),
+        badge_col,
     );
 
     // Top-right duration badge
     let dur_secs = (clip.duration_ms as f32) / 1000.0;
     let dur_txt = format_duration(dur_secs);
     let dur_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 56.0, rect.top() + 8.0),
-        Vec2::new(48.0, 20.0),
+        Pos2::new(rect.right() - 54.0, rect.top() + 8.0),
+        Vec2::new(46.0, 20.0),
     );
-    painter.rect_filled(dur_rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(10, 12, 18, 205));
+    painter.rect_filled(
+        dur_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(10, 12, 18, 210),
+    );
     painter.text(
         dur_rect.center(),
         Align2::CENTER_CENTER,
         dur_txt,
-        FontId::monospace(11.0),
-        TEXT_PRIMARY,
+        FontId::monospace(10.5),
+        Color32::WHITE,
     );
 
     // Bottom scrub timeline bar when hovering left -> right
@@ -516,19 +606,31 @@ fn draw_scrub_preview(
         painter.rect_filled(
             strip_rect,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(8, 10, 16, 210),
+            Color32::from_rgba_unmultiplied(8, 10, 16, 215),
         );
 
         let bar_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 10.0, rect.bottom() - 9.0),
             Pos2::new(rect.right() - 10.0, rect.bottom() - 5.0),
         );
-        painter.rect_filled(bar_rect, CornerRadius::same(2), BORDER_BRIGHT);
+        painter.rect_filled(
+            bar_rect,
+            CornerRadius::same(2),
+            Color32::from_rgb(76, 89, 128),
+        );
 
         let handle_x = bar_rect.left() + bar_rect.width() * t;
         let fill_rect = Rect::from_min_max(bar_rect.min, Pos2::new(handle_x, bar_rect.max.y));
-        painter.rect_filled(fill_rect, CornerRadius::same(2), ACCENT_VIOLET);
-        painter.circle_filled(Pos2::new(handle_x, bar_rect.center().y), 5.0, ACCENT_CYAN);
+        painter.rect_filled(
+            fill_rect,
+            CornerRadius::same(2),
+            Color32::from_rgb(139, 92, 246),
+        );
+        painter.circle_filled(
+            Pos2::new(handle_x, bar_rect.center().y),
+            5.0,
+            Color32::from_rgb(34, 211, 238),
+        );
 
         let time_label = format!(
             "{} / {}",
@@ -539,15 +641,15 @@ fn draw_scrub_preview(
             Pos2::new(rect.left() + 10.0, rect.bottom() - 19.0),
             Align2::LEFT_CENTER,
             time_label,
-            FontId::monospace(11.0),
-            TEXT_PRIMARY,
+            FontId::monospace(10.5),
+            Color32::WHITE,
         );
         painter.text(
             Pos2::new(rect.right() - 10.0, rect.bottom() - 19.0),
             Align2::RIGHT_CENTER,
-            "Click to edit in FilmCraft",
-            FontId::proportional(10.5),
-            ACCENT_CYAN,
+            "Click to edit",
+            FontId::proportional(10.0),
+            Color32::from_rgb(34, 211, 238),
         );
     }
 }
@@ -556,39 +658,65 @@ fn show_tile_metadata(
     ui: &mut Ui,
     state: &mut DashboardState,
     clip: &ClipEntry,
+    inner_w: f32,
     action: &mut Option<DashboardAction>,
 ) {
-    let is_renaming = state.rename_target.as_ref().is_some_and(|(id, _)| id == &clip.id);
+    let pal = palette(ui.ctx());
+    let is_renaming = state
+        .rename_target
+        .as_ref()
+        .is_some_and(|(id, _)| id == &clip.id);
+
     if is_renaming {
         if let Some((id, buf)) = state.rename_target.as_mut() {
             let clip_id = id.clone();
             let mut commit = false;
             let mut cancel = false;
             ui.horizontal(|ui| {
-                let edit_res = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 95.0));
+                let edit_res = ui.add(
+                    egui::TextEdit::singleline(buf).desired_width((inner_w - 92.0).max(80.0)),
+                );
                 if edit_res.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     commit = true;
                 }
-                if ui.button("Save").clicked() {
+                if ui.small_button("Save").clicked() {
                     commit = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.small_button("X").clicked() {
                     cancel = true;
                 }
             });
             if cancel {
                 state.rename_target = None;
-            } else if commit && let Some((_, final_title)) = state.rename_target.take() {
+            } else if commit
+                && let Some((_, final_title)) = state.rename_target.take()
+            {
                 *action = Some(DashboardAction::RenameClip(clip_id, final_title));
             }
         }
     } else {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&clip.title).size(13.5).strong().color(TEXT_PRIMARY));
+            ui.add_sized(
+                Vec2::new((inner_w - 28.0).max(90.0), 18.0),
+                Label::new(
+                    RichText::new(&clip.title)
+                        .size(13.0)
+                        .strong()
+                        .color(pal.text_primary),
+                )
+                .truncate(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let star = if clip.favorite { "★" } else { "☆" };
-                let star_col = if clip.favorite { ACCENT_AMBER } else { TEXT_MUTED };
-                if ui.add(Button::new(RichText::new(star).color(star_col)).frame(false)).clicked() {
+                let star_col = if clip.favorite {
+                    pal.accent_amber
+                } else {
+                    pal.text_muted
+                };
+                if ui
+                    .add(Button::new(RichText::new(star).color(star_col)).frame(false))
+                    .clicked()
+                {
                     *action = Some(DashboardAction::ToggleFavorite(clip.id.clone()));
                 }
             });
@@ -596,18 +724,34 @@ fn show_tile_metadata(
     }
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&clip.game_name).size(11.5).strong().color(ACCENT_VIOLET));
-        ui.label(RichText::new(format!("• {}x{}", clip.width, clip.height)).size(11.0).color(TEXT_MUTED));
+        ui.add(
+            Label::new(
+                RichText::new(&clip.game_name)
+                    .size(11.5)
+                    .strong()
+                    .color(pal.accent_violet),
+            )
+            .truncate(),
+        );
+        ui.label(
+            RichText::new(format!("• {}x{}", clip.width, clip.height))
+                .size(10.5)
+                .color(pal.text_muted),
+        );
     });
 
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         for stem in &clip.stems {
+            // Only show Discord pill if Discord audio was actually recorded on this clip.
+            if stem.kind == AudioStemKind::Discord && !stem.has_audio {
+                continue;
+            }
             let col = match stem.kind {
-                AudioStemKind::Game => ACCENT_CYAN,
-                AudioStemKind::Discord => ACCENT_DISCORD,
-                AudioStemKind::Other => ACCENT_AMBER,
-                AudioStemKind::Microphone => ACCENT_GREEN,
+                AudioStemKind::Game => pal.accent_cyan,
+                AudioStemKind::Discord => pal.accent_discord,
+                AudioStemKind::Other => pal.accent_amber,
+                AudioStemKind::Microphone => pal.accent_green,
             };
             pill_badge(ui, stem.kind.short_badge(), col);
         }
@@ -617,8 +761,8 @@ fn show_tile_metadata(
     ui.horizontal(|ui| {
         if ui
             .add(
-                Button::new(RichText::new("Edit in FilmCraft").size(12.0).strong().color(Color32::WHITE))
-                    .fill(ACCENT_VIOLET)
+                Button::new(RichText::new("Edit").size(11.5).strong().color(Color32::WHITE))
+                    .fill(pal.accent_violet)
                     .corner_radius(CornerRadius::same(6)),
             )
             .clicked()
@@ -627,14 +771,24 @@ fn show_tile_metadata(
         }
 
         if ui
-            .add(Button::new(RichText::new("Rename").size(11.5).color(TEXT_SECONDARY)).fill(BG_CARD_ALT))
+            .add(
+                Button::new(RichText::new("Rename").size(11.0).color(pal.text_secondary))
+                    .fill(pal.bg_card_alt)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(6)),
+            )
             .clicked()
         {
             state.rename_target = Some((clip.id.clone(), clip.title.clone()));
         }
 
         if ui
-            .add(Button::new(RichText::new("Folder").size(11.5).color(TEXT_SECONDARY)).fill(BG_CARD_ALT))
+            .add(
+                Button::new(RichText::new("Folder").size(11.0).color(pal.text_secondary))
+                    .fill(pal.bg_card_alt)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(6)),
+            )
             .clicked()
         {
             *action = Some(DashboardAction::OpenFolder(clip.folder.clone()));
@@ -644,7 +798,11 @@ fn show_tile_metadata(
             let confirming = state.confirm_delete.as_deref() == Some(clip.id.as_str());
             if confirming {
                 if ui
-                    .add(Button::new(RichText::new("Confirm").size(11.5).color(Color32::WHITE)).fill(ACCENT_CRIMSON))
+                    .add(
+                        Button::new(RichText::new("Del").size(11.0).color(Color32::WHITE))
+                            .fill(pal.accent_crimson)
+                            .corner_radius(CornerRadius::same(6)),
+                    )
                     .clicked()
                 {
                     state.confirm_delete = None;
@@ -654,7 +812,12 @@ fn show_tile_metadata(
                     state.confirm_delete = None;
                 }
             } else if ui
-                .add(Button::new(RichText::new("Delete").size(11.5).color(TEXT_MUTED)).fill(BG_CARD_ALT))
+                .add(
+                    Button::new(RichText::new("Delete").size(11.0).color(pal.text_muted))
+                        .fill(pal.bg_card_alt)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(6)),
+                )
                 .clicked()
             {
                 state.confirm_delete = Some(clip.id.clone());
@@ -669,8 +832,9 @@ fn show_empty_library_card(
     status: &CaptureStatus,
     action: &mut Option<DashboardAction>,
 ) {
+    let pal = palette(ui.ctx());
     ui.add_space(24.0);
-    card_frame().show(ui, |ui| {
+    card_frame(ui.ctx()).show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(12.0);
             let title = if completely_empty {
@@ -678,22 +842,31 @@ fn show_empty_library_card(
             } else {
                 "No clips match your current filters"
             };
-            ui.label(RichText::new(title).size(17.0).strong().color(TEXT_PRIMARY));
+            ui.label(
+                RichText::new(title)
+                    .size(17.0)
+                    .strong()
+                    .color(pal.text_primary),
+            );
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "Press {} (default F8) to save the last {}s with separated Game, Discord, Other, and Mic tracks, or {} (default F9) to record a full session.",
-                    "Save Clip", status.target_buffer_secs, "Record"
+                    "Press Save Clip (default F8) to save the last {}s with isolated audio tracks for your open apps, or Record (default F9) for a full session.",
+                    status.target_buffer_secs
                 ))
-                .color(TEXT_SECONDARY),
+                .color(pal.text_secondary),
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        Button::new(RichText::new("Save Instant Clip Now").strong().color(Color32::WHITE))
-                            .fill(ACCENT_VIOLET)
-                            .corner_radius(CornerRadius::same(8)),
+                        Button::new(
+                            RichText::new("Save Instant Clip Now")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.accent_violet)
+                        .corner_radius(CornerRadius::same(8)),
                     )
                     .clicked()
                 {
@@ -701,9 +874,12 @@ fn show_empty_library_card(
                 }
                 if ui
                     .add(
-                        Button::new(RichText::new("Open Capture Studio").color(TEXT_PRIMARY))
-                            .fill(BG_ELEVATED)
-                            .corner_radius(CornerRadius::same(8)),
+                        Button::new(
+                            RichText::new("Open Capture Studio").color(pal.text_primary),
+                        )
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(8)),
                     )
                     .clicked()
                 {

@@ -1,7 +1,14 @@
+//! Anti-cheat-safe global hotkey listener.
+//!
+//! Uses only Windows' official `RegisterHotKey` / `UnregisterHotKey` + `WM_HOTKEY` message
+//! queue — NO `SetWindowsHookEx` keyboard hooks and NO `GetAsyncKeyState` polling loops —
+//! ensuring full compatibility with BattlEye (Rainbow Six Siege), EA Anticheat (Battlefield),
+//! Easy Anti-Cheat, and Riot Vanguard.
+
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -17,8 +24,7 @@ pub struct HotkeyConfig {
     pub mic_mute: String,
 }
 
-/// Starts a background global hotkey listener on Windows supporting both `RegisterHotKey`
-/// and `GetAsyncKeyState` polling fallback (so games using RawInput/DirectInput don't swallow keys).
+/// Starts an anti-cheat-safe background global hotkey listener using Win32 `RegisterHotKey`.
 pub fn spawn_hotkey_listener(
     initial: HotkeyConfig,
     tx: Sender<HotkeyAction>,
@@ -88,7 +94,12 @@ pub fn parse_shortcut(spec: &str) -> Option<ParsedShortcut> {
 
     let key = main_key?;
     let vk = parse_vk(key)?;
-    Some(ParsedShortcut { ctrl, alt, shift, vk })
+    Some(ParsedShortcut {
+        ctrl,
+        alt,
+        shift,
+        vk,
+    })
 }
 
 fn parse_vk(key: &str) -> Option<u16> {
@@ -127,44 +138,106 @@ mod win {
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+        UnregisterHotKey,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
 
-    pub fn run_loop(config: Arc<Mutex<HotkeyConfig>>, stop: Arc<AtomicBool>, tx: Sender<HotkeyAction>) {
-        let mut prev_down = [false; 3];
+    const ID_CLIP: i32 = 1;
+    const ID_RECORD: i32 = 2;
+    const ID_MIC_MUTE: i32 = 3;
+
+    pub fn run_loop(
+        config: Arc<Mutex<HotkeyConfig>>,
+        stop: Arc<AtomicBool>,
+        tx: Sender<HotkeyAction>,
+    ) {
+        let mut active: [Option<ParsedShortcut>; 3] = [None; 3];
+        let mut last_cfg: Option<HotkeyConfig> = None;
+
         while !stop.load(Ordering::Relaxed) {
             let cfg = config
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|e| e.into_inner().clone());
-            let parsed = [
-                (parse_shortcut(&cfg.clip), HotkeyAction::SaveClip),
-                (parse_shortcut(&cfg.record), HotkeyAction::ToggleRecording),
-                (parse_shortcut(&cfg.mic_mute), HotkeyAction::ToggleMicMute),
-            ];
-            for (idx, (sc, action)) in parsed.into_iter().enumerate() {
-                let down = sc.is_some_and(is_pressed);
-                if down && !prev_down[idx] {
-                    let _ = tx.send(action);
-                }
-                prev_down[idx] = down;
+            if last_cfg.as_ref() != Some(&cfg) {
+                sync_registrations(&cfg, &mut active);
+                last_cfg = Some(cfg);
             }
-            std::thread::sleep(Duration::from_millis(25));
+
+            let mut msg = MSG::default();
+            loop {
+                // SAFETY: Reading thread-local `WM_HOTKEY` messages registered by this thread.
+                let has_msg = unsafe {
+                    PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool()
+                };
+                if !has_msg {
+                    break;
+                }
+                let action = match msg.wParam.0 as i32 {
+                    ID_CLIP => Some(HotkeyAction::SaveClip),
+                    ID_RECORD => Some(HotkeyAction::ToggleRecording),
+                    ID_MIC_MUTE => Some(HotkeyAction::ToggleMicMute),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    let _ = tx.send(act);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        unregister_all(&mut active);
+    }
+
+    fn sync_registrations(cfg: &HotkeyConfig, active: &mut [Option<ParsedShortcut>; 3]) {
+        let desired = [
+            (ID_CLIP, parse_shortcut(&cfg.clip)),
+            (ID_RECORD, parse_shortcut(&cfg.record)),
+            (ID_MIC_MUTE, parse_shortcut(&cfg.mic_mute)),
+        ];
+        for (idx, (id, next)) in desired.into_iter().enumerate() {
+            if active[idx] == next {
+                continue;
+            }
+            if active[idx].is_some() {
+                // SAFETY: Unregistering thread-owned hotkey ID.
+                let _ = unsafe { UnregisterHotKey(None, id) };
+                active[idx] = None;
+            }
+            if let Some(sc) = next {
+                let mods = build_modifiers(sc);
+                // SAFETY: Registering standard thread-level Win32 global hotkey (`MOD_NOREPEAT`).
+                if unsafe { RegisterHotKey(None, id, mods, u32::from(sc.vk)) }.is_ok() {
+                    active[idx] = Some(sc);
+                }
+            }
         }
     }
 
-    fn is_key_down(vk: i32) -> bool {
-        // SAFETY: GetAsyncKeyState is safe for any virtual key code.
-        (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
+    fn unregister_all(active: &mut [Option<ParsedShortcut>; 3]) {
+        for (idx, id) in [ID_CLIP, ID_RECORD, ID_MIC_MUTE].into_iter().enumerate() {
+            if active[idx].take().is_some() {
+                // SAFETY: Unregistering thread-owned hotkey ID on shutdown.
+                let _ = unsafe { UnregisterHotKey(None, id) };
+            }
+        }
     }
 
-    fn is_pressed(sc: ParsedShortcut) -> bool {
-        if !is_key_down(i32::from(sc.vk)) {
-            return false;
+    fn build_modifiers(sc: ParsedShortcut) -> HOT_KEY_MODIFIERS {
+        let mut mods = MOD_NOREPEAT;
+        if sc.ctrl {
+            mods |= MOD_CONTROL;
         }
-        let ctrl = is_key_down(i32::from(VK_CONTROL.0));
-        let alt = is_key_down(i32::from(VK_MENU.0));
-        let shift = is_key_down(i32::from(VK_SHIFT.0));
-        ctrl == sc.ctrl && alt == sc.alt && shift == sc.shift
+        if sc.alt {
+            mods |= MOD_ALT;
+        }
+        if sc.shift {
+            mods |= MOD_SHIFT;
+        }
+        mods
     }
 }
 
@@ -176,15 +249,30 @@ mod tests {
     fn parses_function_and_modifier_hotkeys() {
         assert_eq!(
             parse_shortcut("F8"),
-            Some(ParsedShortcut { ctrl: false, alt: false, shift: false, vk: 0x77 })
+            Some(ParsedShortcut {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                vk: 0x77
+            })
         );
         assert_eq!(
             parse_shortcut("Alt+F10"),
-            Some(ParsedShortcut { ctrl: false, alt: true, shift: false, vk: 0x79 })
+            Some(ParsedShortcut {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                vk: 0x79
+            })
         );
         assert_eq!(
             parse_shortcut("Ctrl+Shift+R"),
-            Some(ParsedShortcut { ctrl: true, alt: false, shift: true, vk: b'R' as u16 })
+            Some(ParsedShortcut {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                vk: b'R' as u16
+            })
         );
     }
 }

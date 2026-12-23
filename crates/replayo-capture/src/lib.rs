@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 use audio_capture::{
     AudioCaptureHandle, AudioCaptureTarget, AudioMeters, AudioRuntimeContext, list_input_devices,
 };
-use game_detect::{RunningWindow, detect_active_game, find_root_pids_for_names, list_visible_windows};
+use game_detect::{
+    DetectedVoiceApp, RunningWindow, detect_active_game, find_open_voice_apps,
+    list_visible_windows,
+};
 use hotkeys::{HotkeyAction, HotkeyConfig, HotkeyHandle, spawn_hotkey_listener};
 use replayo_core::games::DetectedGame;
 use replayo_core::library::ClipEntry;
@@ -50,6 +53,8 @@ pub struct CaptureStatus {
     pub audio_meters: [f32; 4],
     pub mic_muted: bool,
     pub discord_pid: Option<u32>,
+    /// Voice-chat applications (e.g., Discord, Vesktop, TeamSpeak) currently open on the PC.
+    pub open_voice_apps: Vec<DetectedVoiceApp>,
     pub last_error: Option<String>,
 }
 
@@ -80,6 +85,7 @@ struct SharedState {
     detected_game: Option<DetectedGame>,
     target_override: Option<RunningWindow>,
     discord_pid: Option<u32>,
+    open_voice_apps: Vec<DetectedVoiceApp>,
     recording: Option<PlainRecordingSession>,
     encoder_backend: String,
     last_error: Option<String>,
@@ -122,6 +128,7 @@ impl CaptureController {
             detected_game: None,
             target_override: None,
             discord_pid: None,
+            open_voice_apps: Vec::new(),
             recording: None,
             encoder_backend: "initializing".to_owned(),
             last_error: None,
@@ -250,6 +257,7 @@ impl CaptureController {
                 audio_meters: meters,
                 mic_muted,
                 discord_pid: None,
+                open_voice_apps: Vec::new(),
                 last_error: None,
             };
         };
@@ -279,6 +287,7 @@ impl CaptureController {
             audio_meters: meters,
             mic_muted,
             discord_pid: st.discord_pid,
+            open_voice_apps: st.open_voice_apps.clone(),
             last_error: st.last_error.clone(),
         }
     }
@@ -529,11 +538,12 @@ fn refresh_game_and_discord(shared: &Mutex<SharedState>) {
     };
 
     let next_game = detect_active_game(&custom_rules);
-    let discord_roots = find_root_pids_for_names(&discord_procs);
-    let next_discord = discord_roots.first().copied();
+    let open_voice_apps = find_open_voice_apps(&discord_procs);
+    let next_discord = open_voice_apps.first().map(|app| app.pid);
 
     if let Ok(mut st) = shared.lock() {
         st.discord_pid = next_discord;
+        st.open_voice_apps = open_voice_apps;
         if next_game.as_ref().map(|g| g.pid) != prev_game_pid {
             st.detected_game = next_game.clone();
             st.events.push_back(CaptureEvent::GameChanged(next_game));
