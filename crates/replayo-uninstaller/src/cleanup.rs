@@ -479,15 +479,32 @@ mod tests {
 
     #[test]
     fn safety_guards_protect_system_and_root_folders() {
-        assert!(!is_safe_clips_dir_to_delete(Path::new("/")));
-        assert!(!is_safe_clips_dir_to_delete(Path::new("/Users/Alice/Documents")));
-        assert!(!is_safe_clips_dir_to_delete(Path::new("/Users/Alice/Desktop")));
-        assert!(is_safe_clips_dir_to_delete(Path::new(
-            "/Users/Alice/Documents/Replayo"
-        )));
-        assert!(is_safe_clips_dir_to_delete(Path::new("/data/GameClips")));
-        assert!(is_safe_app_dir(Path::new("/tmp/local/Replayo")));
-        assert!(!is_safe_app_dir(Path::new("/tmp/local/OtherApp")));
+        let root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+        assert!(!is_safe_clips_dir_to_delete(root));
+        assert!(!is_safe_clips_dir_to_delete(
+            &root.join("Users").join("Alice").join("Documents")
+        ));
+        assert!(!is_safe_clips_dir_to_delete(
+            &root.join("Users").join("Alice").join("Desktop")
+        ));
+        assert!(is_safe_clips_dir_to_delete(
+            &root
+                .join("Users")
+                .join("Alice")
+                .join("Documents")
+                .join("Replayo")
+        ));
+        assert!(is_safe_clips_dir_to_delete(
+            &root.join("data").join("GameClips")
+        ));
+        assert!(is_safe_app_dir(&root.join("tmp").join("local").join("Replayo")));
+        assert!(!is_safe_app_dir(
+            &root.join("tmp").join("local").join("OtherApp")
+        ));
     }
 
     #[test]
