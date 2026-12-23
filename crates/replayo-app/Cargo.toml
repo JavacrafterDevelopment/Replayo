@@ -20,6 +20,7 @@ cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e
 craft = { workspace = true, features = ["ui-app", "dialogs", "gpu-startup", "platform-clipboard-system", "font-catalog"] }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11"] }
 egui = { workspace = true }
+filmcraft-codecs = { workspace = true }
 filmcraft-engine = { workspace = true }
 filmcraft-export = { workspace = true }
 filmcraft-format = { workspace = true }

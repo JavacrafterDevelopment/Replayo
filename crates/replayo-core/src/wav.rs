@@ -5,6 +5,12 @@ use std::path::Path;
 /// Standard sample rate used across all Replayo separated audio stems.
 pub const SAMPLE_RATE: u32 = 48_000;
 
+/// Quantizes one `f32` sample to 16-bit PCM; non-finite samples become silence.
+pub fn f32_to_i16(s: f32) -> i16 {
+    let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+    (clamped * 32767.0).round() as i16
+}
+
 /// Writes interleaved stereo `f32` PCM samples (`L, R, L, R, ...`) as a 16-bit PCM WAV file.
 pub fn write_stereo_f32_as_i16_wav(path: &Path, sample_rate: u32, interleaved_lr: &[f32]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -35,8 +41,7 @@ pub fn write_stereo_f32_as_i16_wav(path: &Path, sample_rate: u32, interleaved_lr
     w.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
 
     for &s in &interleaved_lr[..sample_count] {
-        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-        let q = (clamped * 32767.0).round() as i16;
+        let q = f32_to_i16(s);
         w.write_all(&q.to_le_bytes()).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
@@ -79,8 +84,7 @@ impl StreamingWavWriter {
     pub fn write_stereo_f32(&mut self, interleaved_lr: &[f32]) -> Result<(), String> {
         let count = interleaved_lr.len() - (interleaved_lr.len() % 2);
         for &s in &interleaved_lr[..count] {
-            let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-            let q = (clamped * 32767.0).round() as i16;
+            let q = f32_to_i16(s);
             self.writer.write_all(&q.to_le_bytes()).map_err(|e| e.to_string())?;
         }
         self.data_bytes += (count * 2) as u64;

@@ -125,6 +125,15 @@ impl Drop for AudioCaptureHandle {
     }
 }
 
+/// Creates the audio library's process-wide device enumerator. Call once on the main thread before
+/// anything else uses audio devices: on Windows the enumerator belongs to the COM apartment of the
+/// first thread that uses it and becomes invalid when that thread ends.
+pub fn prime_audio_host() {
+    let _ = std::panic::catch_unwind(|| {
+        let _ = cpal::default_host().output_devices().map(|_| ());
+    });
+}
+
 /// Enumerates all available microphone/input device names.
 pub fn list_input_devices() -> Vec<String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -39,6 +39,9 @@ pub enum DashboardAction {
     RefreshLibrary,
 }
 
+/// Clip previews kept loaded. One holds 16 thumbnails, about 4 MB.
+const MAX_LOADED_STRIPS: usize = 24;
+
 struct StripJob {
     clip_id: String,
     video_path: PathBuf,
@@ -58,6 +61,8 @@ pub struct DashboardState {
     pub rename_target: Option<(String, String)>,
     pub confirm_delete: Option<String>,
     textures: HashMap<String, Vec<TextureHandle>>,
+    /// The frame each loaded clip was last on screen, to unload the ones scrolled away longest.
+    last_shown: HashMap<String, u64>,
     requested: HashSet<String>,
     failed: HashSet<String>,
     job_tx: Sender<StripJob>,
@@ -102,6 +107,7 @@ impl DashboardState {
             rename_target: None,
             confirm_delete: None,
             textures: HashMap::new(),
+            last_shown: HashMap::new(),
             requested: HashSet::new(),
             failed: HashSet::new(),
             job_tx,
@@ -111,6 +117,7 @@ impl DashboardState {
 
     pub fn invalidate_clip(&mut self, clip_id: &str) {
         self.textures.remove(clip_id);
+        self.last_shown.remove(clip_id);
         self.requested.remove(clip_id);
         self.failed.remove(clip_id);
     }
@@ -137,6 +144,31 @@ impl DashboardState {
             } else {
                 self.failed.insert(msg.clip_id);
             }
+        }
+    }
+
+    /// Loads the preview of a clip that is on screen.
+    fn note_shown(&mut self, clip: &ClipEntry, frame: u64) {
+        self.last_shown.insert(clip.id.clone(), frame);
+        self.ensure_strip_requested(clip);
+    }
+
+    /// Unloads the previews that have been off screen longest once more than
+    /// [`MAX_LOADED_STRIPS`] are loaded; they load again when scrolled back to.
+    fn unload_hidden_strips(&mut self, frame: u64) {
+        let excess = self.textures.len().saturating_sub(MAX_LOADED_STRIPS);
+        if excess == 0 {
+            return;
+        }
+        let mut hidden: Vec<(u64, String)> = self
+            .textures
+            .keys()
+            .map(|id| (self.last_shown.get(id).copied().unwrap_or(0), id.clone()))
+            .filter(|(shown, _)| *shown != frame)
+            .collect();
+        hidden.sort_unstable();
+        for (_, id) in hidden.into_iter().take(excess) {
+            self.invalidate_clip(&id);
         }
     }
 
@@ -205,13 +237,13 @@ pub fn show_dashboard(
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for clip in row {
-                        state.ensure_strip_requested(clip);
                         show_clip_box(ui, state, clip, card_w, &mut action);
                     }
                 });
                 ui.add_space(spacing);
             }
         });
+    state.unload_hidden_strips(ui.ctx().cumulative_frame_nr());
 
     action
 }
@@ -489,6 +521,9 @@ fn show_clip_box(
 
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(inner_w, thumb_h), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        state.note_shown(clip, ui.ctx().cumulative_frame_nr());
+                    }
                     draw_scrub_preview(ui, rect, &resp, state.textures.get(&clip.id), clip);
 
                     if resp.clicked() {

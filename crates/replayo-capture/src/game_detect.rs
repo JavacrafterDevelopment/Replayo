@@ -96,6 +96,9 @@ pub fn find_open_voice_apps(exe_names: &[String]) -> Vec<DetectedVoiceApp> {
 }
 
 #[cfg(windows)]
+pub(crate) use win::pids_of_same_executable;
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod win {
     use super::{DetectedVoiceApp, RunningWindow, friendly_voice_app_name};
@@ -147,6 +150,20 @@ mod win {
         // SAFETY: `snap` is a valid owned snapshot handle.
         let _ = unsafe { CloseHandle(snap) };
         entries
+    }
+
+    /// Process IDs of other running copies of this executable, matched by file name.
+    pub fn pids_of_same_executable() -> Vec<u32> {
+        let own_pid = std::process::id();
+        let procs = snapshot_processes();
+        let Some((_, own_name)) = procs.get(&own_pid) else {
+            return Vec::new();
+        };
+        procs
+            .iter()
+            .filter(|(pid, (_, name))| **pid != own_pid && name.eq_ignore_ascii_case(own_name))
+            .map(|(pid, _)| *pid)
+            .collect()
     }
 
     pub fn detect_active_game_win(custom_rules: &[CustomGameRule]) -> Option<DetectedGame> {
