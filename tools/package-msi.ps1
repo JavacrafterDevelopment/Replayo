@@ -1,5 +1,6 @@
 param(
     [string]$StageDir = "dist/portable-stage",
+    [string]$UninstallerPath = "target/x86_64-pc-windows-msvc/release/Replayo-Uninstaller.exe",
     [string]$OutDir = "dist",
     [string]$Version = ""
 )
@@ -15,8 +16,12 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 
 $msiVersion = $Version.Split('-')[0].Split('+')[0]
-if (-not (Test-Path (Join-Path $StageDir "Replayo.exe"))) {
-    throw "Staging binary not found at $StageDir/Replayo.exe (run package-portable.ps1 first)"
+$replayoExe = Join-Path $StageDir "Replayo.exe"
+if (-not (Test-Path $replayoExe)) {
+    throw "Staging binary not found at $replayoExe (run package-portable.ps1 first)"
+}
+if (-not (Test-Path $UninstallerPath)) {
+    throw "Uninstaller binary not found at $UninstallerPath (build replayo-uninstaller first)"
 }
 
 if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
@@ -26,9 +31,24 @@ if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
 }
 
 $repoRoot = (Resolve-Path ".").Path
-$absStage = (Resolve-Path $StageDir).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+# Stage MSI-only files in a dedicated folder so portable-stage stays clean and portable.
+$msiStage = Join-Path $OutDir "msi-stage"
+if (Test-Path $msiStage) {
+    Remove-Item -Recurse -Force $msiStage
+}
+New-Item -ItemType Directory -Force -Path $msiStage | Out-Null
+
+Copy-Item $replayoExe (Join-Path $msiStage "Replayo.exe")
+Copy-Item $UninstallerPath (Join-Path $msiStage "Replayo-Uninstaller.exe")
+[System.IO.File]::WriteAllText(
+    (Join-Path $msiStage "msi-install.marker"),
+    "version=$Version`nmode=msi`n",
+    (New-Object System.Text.UTF8Encoding($false))
+)
+
+$absMsiStage = (Resolve-Path $msiStage).Path
 $msiName = "Replayo-$Version-x64.msi"
 $msiPath = Join-Path $OutDir $msiName
 
@@ -36,7 +56,7 @@ wix build `
     -arch x64 `
     -d "ProductVersion=$msiVersion" `
     -d "RepoRoot=$repoRoot" `
-    -d "StageDir=$absStage" `
+    -d "StageDir=$absMsiStage" `
     -o $msiPath `
     installer/Replayo.wxs
 

@@ -127,36 +127,42 @@ impl Drop for AudioCaptureHandle {
 
 /// Enumerates all available microphone/input device names.
 pub fn list_input_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    let Ok(devices) = host.input_devices() else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    for dev in devices {
-        if let Ok(desc) = dev.description() {
-            names.push(desc.name().to_owned());
-        } else {
-            names.push(dev.to_string());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let host = cpal::default_host();
+        let Ok(devices) = host.input_devices() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for dev in devices {
+            if let Ok(desc) = dev.description() {
+                names.push(desc.name().to_owned());
+            } else {
+                names.push(dev.to_string());
+            }
         }
-    }
-    names
+        names
+    }))
+    .unwrap_or_default()
 }
 
 /// Enumerates all available playback/output device names.
 pub fn list_output_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    let Ok(devices) = host.output_devices() else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    for dev in devices {
-        if let Ok(desc) = dev.description() {
-            names.push(desc.name().to_owned());
-        } else {
-            names.push(dev.to_string());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let host = cpal::default_host();
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for dev in devices {
+            if let Ok(desc) = dev.description() {
+                names.push(desc.name().to_owned());
+            } else {
+                names.push(dev.to_string());
+            }
         }
-    }
-    names
+        names
+    }))
+    .unwrap_or_default()
 }
 
 fn select_input_device(preferred: Option<&str>) -> Option<cpal::Device> {
@@ -223,6 +229,18 @@ fn push_mic_chunk(raw_f32: &[f32], channels: usize, src_rate: u32, runtime: &Aud
 }
 
 fn run_mic_capture(
+    stop: Arc<AtomicBool>,
+    preferred: Option<String>,
+    runtime: AudioRuntimeContext,
+) {
+    let meters = Arc::clone(&runtime.meters);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        run_mic_capture_inner(stop, preferred, runtime);
+    }));
+    meters.clear_peak(3);
+}
+
+fn run_mic_capture_inner(
     stop: Arc<AtomicBool>,
     preferred: Option<String>,
     runtime: AudioRuntimeContext,
@@ -487,7 +505,7 @@ mod win {
         BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     };
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows::Win32::System::Variant::VT_BLOB;
     use windows::core::{HRESULT, IUnknown, Interface, implement};
 
@@ -579,9 +597,27 @@ mod win {
         }
     }
 
+    struct WinEvent(HANDLE);
+
+    // SAFETY: Win32 event handles can safely be signaled and waited on across threads.
+    unsafe impl Send for WinEvent {}
+    // SAFETY: Win32 event handles are thread-safe kernel objects.
+    unsafe impl Sync for WinEvent {}
+
+    impl Drop for WinEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned Win32 event handle from `CreateEventW`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     #[implement(IActivateAudioInterfaceCompletionHandler)]
     struct ActivationHandler {
-        event: HANDLE,
+        event: Arc<WinEvent>,
     }
 
     impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
@@ -589,9 +625,9 @@ mod win {
             &self,
             _activateoperation: windows::core::Ref<'_, IActivateAudioInterfaceAsyncOperation>,
         ) -> windows::core::Result<()> {
-            // SAFETY: `self.event` is a valid Win32 manual-reset event created before
-            // `ActivateAudioInterfaceAsync` and closed only after waiting completes.
-            unsafe { SetEvent(self.event) }
+            // SAFETY: `self.event.0` is owned by `Arc<WinEvent>` and remains valid for the
+            // entire lifetime of this COM callback object.
+            unsafe { SetEvent(self.event.0) }
         }
     }
 
@@ -643,7 +679,10 @@ mod win {
                 },
             },
         };
-        let propvar = PROPVARIANT {
+        // CRITICAL: Wrap `PROPVARIANT` in `ManuallyDrop` so `PROPVARIANT::drop` does NOT invoke
+        // `PropVariantClear` -> `CoTaskMemFree` on the stack pointer `&mut params` (which causes
+        // immediate STATUS_HEAP_CORRUPTION 0xC0000374 on Windows!).
+        let propvar = ManuallyDrop::new(PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
                 Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                     vt: VT_BLOB,
@@ -658,42 +697,32 @@ mod win {
                     },
                 }),
             },
-        };
+        });
 
-        // SAFETY: Creating a Win32 event object with default security attributes.
-        let event = unsafe { CreateEventW(None, true, false, None) }
+        // SAFETY: Creating a Win32 manual-reset event object with default security attributes.
+        let raw_event = unsafe { CreateEventW(None, true, false, None) }
             .map_err(|e| format!("CreateEventW: {e}"))?;
-        let handler: IActivateAudioInterfaceCompletionHandler =
-            ActivationHandler { event }.into();
+        let event = Arc::new(WinEvent(raw_event));
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
+            event: Arc::clone(&event),
+        }
+        .into();
 
         // SAFETY: `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` and `propvar` point to live stack memory
-        // for the synchronous wait below until activation completes.
+        // for the synchronous wait below until activation completes. `propvar` is `ManuallyDrop`
+        // so `PropVariantClear` will never attempt to `CoTaskMemFree` `&mut params`.
         let op = unsafe {
             ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some(&propvar),
+                Some(&*propvar),
                 &handler,
             )
-        };
-
-        let op = match op {
-            Ok(op) => op,
-            Err(e) => {
-                // SAFETY: `event` is a valid handle from `CreateEventW`.
-                unsafe {
-                    let _ = CloseHandle(event);
-                }
-                return Err(format!("ActivateAudioInterfaceAsync: {e}"));
-            }
-        };
-
-        // SAFETY: `event` remains valid until `WaitForSingleObject` returns.
-        let wait_res = unsafe { WaitForSingleObject(event, INFINITE) };
-        // SAFETY: `event` is no longer needed once waited.
-        unsafe {
-            let _ = CloseHandle(event);
         }
+        .map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?;
+
+        // SAFETY: `event.0` is kept alive by `Arc<WinEvent>` until both caller and handler drop.
+        let wait_res = unsafe { WaitForSingleObject(event.0, 5_000) };
         if wait_res != WAIT_OBJECT_0 {
             return Err("WASAPI process loopback activation timed out".to_owned());
         }
@@ -722,15 +751,16 @@ mod win {
             .map_err(|e| format!("IMMDevice::Activate: {e}"))?;
         // SAFETY: `GetMixFormat` allocates a `WAVEFORMATEX` block freed via `CoTaskMemFree`.
         let pwfx = unsafe { client.GetMixFormat() }.map_err(|e| format!("GetMixFormat: {e}"))?;
-        // SAFETY: Non-null `pwfx` returned by successful `GetMixFormat`.
+        if pwfx.is_null() {
+            return Err("GetMixFormat returned null format".to_owned());
+        }
+        // SAFETY: Verified non-null `pwfx` returned by successful `GetMixFormat`.
         let fmt = unsafe { *pwfx };
-        // SAFETY: Free COM-allocated format struct after copying fields.
-        unsafe { CoTaskMemFree(Some(pwfx as *const c_void)) };
         let wanted = WAVEFORMATEX {
             wFormatTag: 3, // IEEE float
             nChannels: 2,
-            nSamplesPerSec: fmt.nSamplesPerSec,
-            nAvgBytesPerSec: fmt.nSamplesPerSec * 8,
+            nSamplesPerSec: fmt.nSamplesPerSec.max(8_000),
+            nAvgBytesPerSec: fmt.nSamplesPerSec.max(8_000) * 8,
             nBlockAlign: 8,
             wBitsPerSample: 32,
             cbSize: 0,
@@ -739,9 +769,35 @@ mod win {
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         // SAFETY: Valid initialized `WAVEFORMATEX` for shared loopback mode.
-        unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wanted, None) }
-            .map_err(|e| format!("IAudioClient::Initialize fallback loopback: {e}"))?;
-        Ok((client, wanted.nSamplesPerSec, wanted.nChannels, wanted.wBitsPerSample))
+        let init_wanted =
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wanted, None) };
+        if init_wanted.is_ok() {
+            // SAFETY: Free COM-allocated format struct from `GetMixFormat`.
+            unsafe { CoTaskMemFree(Some(pwfx as *const c_void)) };
+            return Ok((client, wanted.nSamplesPerSec, wanted.nChannels, wanted.wBitsPerSample));
+        }
+
+        // Some audio drivers reject AUTOCONVERTPCM on loopback; fall back to native 32-bit float mix format.
+        let is_float32 = fmt.wBitsPerSample == 32 && fmt.nChannels > 0;
+        let native_res = if is_float32 {
+            // SAFETY: `pwfx` is the device's own mix format returned by `GetMixFormat`.
+            unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    200_000,
+                    0,
+                    pwfx,
+                    None,
+                )
+            }
+        } else {
+            init_wanted
+        };
+        // SAFETY: Free COM-allocated format struct from `GetMixFormat`.
+        unsafe { CoTaskMemFree(Some(pwfx as *const c_void)) };
+        native_res.map_err(|e| format!("IAudioClient::Initialize fallback loopback: {e}"))?;
+        Ok((client, fmt.nSamplesPerSec.max(8_000), fmt.nChannels, fmt.wBitsPerSample))
     }
 
     fn open_stem_client(mode: StemMode) -> Result<(IAudioClient, u32, usize, bool), String> {
@@ -805,29 +861,43 @@ mod win {
         runtime: AudioRuntimeContext,
         canceller: Arc<Mutex<DiscordEchoCanceller>>,
     ) {
-        let _com = ComScope::enter();
         let stem_idx = match mode {
             StemMode::IncludePid { stem_idx, .. } => stem_idx,
             StemMode::OtherExclude { .. } => 2,
             StemMode::DefaultEndpointLoopback { stem_idx } => stem_idx,
         };
+        let meters = Arc::clone(&runtime.meters);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            run_wasapi_stem_inner(mode, stem_idx, stop, runtime, canceller);
+        }));
+        meters.clear_peak(stem_idx);
+    }
+
+    fn run_wasapi_stem_inner(
+        mode: StemMode,
+        stem_idx: usize,
+        stop: Arc<AtomicBool>,
+        runtime: AudioRuntimeContext,
+        canceller: Arc<Mutex<DiscordEchoCanceller>>,
+    ) {
+        let _com = ComScope::enter();
         let subtract_discord = matches!(
             mode,
             StemMode::OtherExclude { subtract_discord: true, .. }
         );
 
         let Ok((client, src_rate, channels, is_fallback_device)) = open_stem_client(mode) else {
-            runtime.meters.clear_peak(stem_idx);
             return;
         };
+        if channels == 0 {
+            return;
+        }
         // SAFETY: Valid initialized `IAudioClient`.
         let Ok(capture) = (unsafe { client.GetService::<IAudioCaptureClient>() }) else {
-            runtime.meters.clear_peak(stem_idx);
             return;
         };
         // SAFETY: Starting valid initialized capture client.
         if unsafe { client.Start() }.is_err() {
-            runtime.meters.clear_peak(stem_idx);
             return;
         }
 
@@ -847,7 +917,6 @@ mod win {
         unsafe {
             let _ = client.Stop();
         }
-        runtime.meters.clear_peak(stem_idx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -879,22 +948,32 @@ mod win {
                 if unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }.is_err() {
                     return;
                 }
-                let sample_count = (num_frames as usize) * channels;
-                let mut stereo = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                    vec![0.0_f32; (num_frames as usize) * 2]
+                let frames = num_frames as usize;
+                let mut stereo = if frames == 0 {
+                    Vec::new()
+                } else if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
+                    let silent = vec![0.0_f32; frames * 2];
+                    if src_rate != SAMPLE_RATE {
+                        resample_stereo_linear(&silent, src_rate, SAMPLE_RATE)
+                    } else {
+                        silent
+                    }
                 } else {
-                    // SAFETY: `GetBuffer` guarantees `sample_count` `f32` elements at `data_ptr`
-                    // when `WAVEFORMATEX` was configured as 32-bit float.
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(data_ptr as *const f32, sample_count)
-                    };
-                    let mut st = Vec::with_capacity((num_frames as usize) * 2);
-                    for f in 0..num_frames as usize {
+                    let mut st = Vec::with_capacity(frames * 2);
+                    let f32_ptr = data_ptr as *const f32;
+                    for f in 0..frames {
                         let base = f * channels;
-                        let l = raw[base];
-                        let r = if channels >= 2 { raw[base + 1] } else { l };
-                        st.push(l);
-                        st.push(r);
+                        // SAFETY: `GetBuffer` guarantees `frames * channels` `f32` samples at
+                        // `data_ptr` while locked; `read_unaligned` handles arbitrary alignment.
+                        let l = unsafe { ptr::read_unaligned(f32_ptr.add(base)) };
+                        let r = if channels >= 2 {
+                            // SAFETY: `channels >= 2` guarantees `base + 1` is in-bounds.
+                            unsafe { ptr::read_unaligned(f32_ptr.add(base + 1)) }
+                        } else {
+                            l
+                        };
+                        st.push(if l.is_finite() { l } else { 0.0 });
+                        st.push(if r.is_finite() { r } else { 0.0 });
                     }
                     if src_rate != SAMPLE_RATE {
                         resample_stereo_linear(&st, src_rate, SAMPLE_RATE)

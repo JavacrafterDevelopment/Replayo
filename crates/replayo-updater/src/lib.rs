@@ -21,7 +21,7 @@ pub const UPDATES_BRANCH: &str = "updates";
 pub const PORTABLE_ZIP_NAME: &str = "Replayo-windows-x64.zip";
 
 const MAX_DOWNLOAD_BYTES: u64 = 300 * 1024 * 1024;
-const USER_AGENT: &str = "Replayo-Updater/0.1";
+const USER_AGENT: &str = concat!("Replayo-Updater/", env!("CARGO_PKG_VERSION"));
 
 /// Schema for `update.json` hosted on the `updates` branch.
 #[derive(Debug, Clone, Serialize, Deserialize)]

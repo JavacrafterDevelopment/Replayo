@@ -11,6 +11,7 @@ mod filmcraft_audio_in;
 mod settings_view;
 mod theme;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,7 @@ use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_ui_egui::FilmcraftApp;
 use replayo_capture::{CaptureController, CaptureEvent, CaptureMode, CaptureStatus};
 use replayo_core::library::{ClipEntry, ClipLibrary};
-use replayo_core::settings::{ReplayoSettings, app_data_dir};
+use replayo_core::settings::{ReplayoSettings, app_data_dir, uninstaller_exe_path};
 use replayo_updater::{
     AvailableUpdate, UpdateOutcome, UpdateState, check_for_updates, cleanup_after_update,
     install_update_and_relaunch,
@@ -107,8 +108,13 @@ struct ReplayoApp {
 }
 
 fn main() -> eframe::Result {
+    let logs_dir = app_data_dir().join("logs");
+    craft::platform::logs::crash::install("Replayo", APP_VERSION, Some(logs_dir));
+
     cleanup_after_update();
-    let just_updated = std::env::args().any(|a| a == "--updated");
+    let args: Vec<String> = std::env::args().collect();
+    let just_updated = args.iter().any(|a| a == "--updated");
+    let forced_mode = parse_graphics_arg(&args);
 
     let _hw_decoders = filmcraft_platform::register();
     register_gpu_frame_renderer();
@@ -121,16 +127,83 @@ fn main() -> eframe::Result {
     filmcraft_ui_egui::framework::start_font_catalog(fonts);
 
     let settings = ReplayoSettings::load();
-    let options = build_native_options();
+    let _ = std::fs::create_dir_all(settings.clips_root());
 
-    eframe::run_native(
-        "Replayo",
-        options,
-        Box::new(move |cc| Ok(Box::new(create_replayo_app(cc, settings, just_updated)))),
-    )
+    let modes = graphics_startup_modes(forced_mode);
+    let mut last_err: Option<eframe::Error> = None;
+
+    for mode in modes {
+        let options = build_native_options(mode);
+        let run_settings = settings.clone();
+        match eframe::run_native(
+            "Replayo",
+            options,
+            Box::new(move |cc| Ok(Box::new(create_replayo_app(cc, run_settings, just_updated)))),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if startup::is_graphics_failure(&err) => {
+                log::warn!("Graphics mode {} failed on startup: {err}", mode.name());
+                craft::platform::logs::crash::record(&format!(
+                    "Graphics mode {} failed on startup: {err}",
+                    mode.name()
+                ));
+                last_err = Some(err);
+            }
+            Err(err) => {
+                craft::platform::logs::crash::record(&format!("Fatal startup error: {err}"));
+                show_startup_error_dialog(&err.to_string());
+                return Err(err);
+            }
+        }
+    }
+
+    let err = last_err.unwrap_or_else(|| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::other(
+            "No compatible graphics backend could be initialized.",
+        )))
+    });
+    craft::platform::logs::crash::record(&format!(
+        "All graphics startup modes failed: {err}"
+    ));
+    show_startup_error_dialog(&err.to_string());
+    Err(err)
 }
 
-fn build_native_options() -> eframe::NativeOptions {
+fn parse_graphics_arg(args: &[String]) -> Option<Mode> {
+    args.windows(2)
+        .find(|w| w[0] == "--graphics")
+        .and_then(|w| Mode::parse(&w[1]))
+}
+
+fn graphics_startup_modes(forced: Option<Mode>) -> Vec<Mode> {
+    if let Some(m) = forced {
+        return vec![m];
+    }
+    #[cfg(windows)]
+    {
+        // Prefer DX12 first on Windows to avoid buggy Vulkan ICDs and AMD OpenGL driver crashes,
+        // then fall back to Default and Software (WARP) automatically.
+        vec![Mode::Dx12, Mode::Default, Mode::Software]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![Mode::Default, Mode::LowPower, Mode::Software]
+    }
+}
+
+fn show_startup_error_dialog(detail: &str) {
+    let log_hint = app_data_dir().join("logs");
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Replayo failed to start")
+        .set_description(format!(
+            "Replayo could not initialize its window or graphics device.\n\nDetails: {detail}\n\nCrash logs: {}",
+            log_hint.display()
+        ))
+        .show();
+}
+
+fn build_native_options(mode: Mode) -> eframe::NativeOptions {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/replayo.png"))
         .unwrap_or_default();
     let mut options = eframe::NativeOptions {
@@ -143,7 +216,7 @@ fn build_native_options() -> eframe::NativeOptions {
         ..Default::default()
     };
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        startup::apply(setup, Mode::Default);
+        startup::apply(setup, mode);
         let base_desc = setup.device_descriptor.clone();
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_desc(adapter);
@@ -159,7 +232,7 @@ fn frame_decision() -> craft::window::policy::Decision {
     craft::window::policy::decide_for_family(
         craft::window::Prefix::new("REPLAYO"),
         backend,
-        craft::window::policy::TitleBarPref::default(),
+        craft::window::policy::TitleBarPref::System,
         craft::window::policy::CaptionFamily::Windows,
     )
 }
@@ -210,21 +283,31 @@ fn create_replayo_app(
     if let Some(rs) = cc.wgpu_render_state.clone() {
         filmcraft.set_wgpu(rs);
     }
-    filmcraft.audio = Some(Box::new(filmcraft_audio::CpalOut::new()));
+    if let Ok(audio_out) = catch_unwind(AssertUnwindSafe(filmcraft_audio::CpalOut::new)) {
+        filmcraft.audio = Some(Box::new(audio_out));
+    } else {
+        log::warn!("Audio output initialization panicked; FilmCraft playback will run silently.");
+    }
     let doc_rate = filmcraft
         .session
         .active_sequence()
         .map(|s| s.settings.sample_rate);
-    filmcraft.scrub_out = Some(Box::new(filmcraft_audio::CpalScrubOut::new(
-        &filmcraft.session.prefs.audio_hardware,
-        doc_rate,
-    )));
+    let hw_prefs = filmcraft.session.prefs.audio_hardware.clone();
+    if let Ok(scrub_out) =
+        catch_unwind(AssertUnwindSafe(|| filmcraft_audio::CpalScrubOut::new(&hw_prefs, doc_rate)))
+    {
+        filmcraft.scrub_out = Some(Box::new(scrub_out));
+    } else {
+        log::warn!("Audio scrub initialization panicked; scrubbing will run silently.");
+    }
 
     let library = ClipLibrary::scan(settings.clips_root());
     let capture = CaptureController::start(settings.clone());
     let studio_state = CaptureStudioState {
-        visible_windows: capture.list_windows(),
-        input_devices: capture.list_microphones(),
+        visible_windows: catch_unwind(AssertUnwindSafe(|| capture.list_windows()))
+            .unwrap_or_default(),
+        input_devices: catch_unwind(AssertUnwindSafe(|| capture.list_microphones()))
+            .unwrap_or_default(),
     };
 
     let logo_tex = load_logo_texture(&cc.egui_ctx);
@@ -362,11 +445,13 @@ impl eframe::App for ReplayoApp {
         if self.should_exit_for_update {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        craft::ui::shell::embed::logic(ctx, || craft::ui::shell::embed::CloseDecision::Close);
         // Keep subtle UI animation responsive while recording/monitoring meters.
         ctx.request_repaint_after(Duration::from_millis(66));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        filmcraft_ui_egui::framework::before_ui(ui.ctx(), frame);
         if self.show_splash {
             let update_state = self.update_shared.snapshot();
             self.render_update_splash(ui, &update_state);
@@ -886,16 +971,20 @@ impl ReplayoApp {
             }
             EditorAction::SaveFilmcraftProject => {
                 let res = self.filmcraft.session.execute("file.save", json!({}));
-                if res.is_err()
-                    && let Some(path) = rfd::FileDialog::new()
+                if res.is_err() {
+                    let projects_dir = self.settings.projects_root();
+                    let _ = std::fs::create_dir_all(&projects_dir);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_directory(&projects_dir)
                         .add_filter("FilmCraft Project", &["fcproj"])
                         .set_file_name("replayo-edit.fcproj")
                         .save_file()
-                {
-                    let _ = self
-                        .filmcraft
-                        .session
-                        .execute("file.saveAs", json!({ "path": path }));
+                    {
+                        let _ = self
+                            .filmcraft
+                            .session
+                            .execute("file.saveAs", json!({ "path": path }));
+                    }
                 }
             }
         }
@@ -908,18 +997,56 @@ impl ReplayoApp {
                 self.capture.update_settings(self.settings.clone());
             }
             SettingsAction::BrowseClipsFolder => {
-                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                let current_dir = self.settings.clips_root();
+                let mut dialog = rfd::FileDialog::new();
+                if current_dir.exists() {
+                    dialog = dialog.set_directory(&current_dir);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    let _ = std::fs::create_dir_all(&folder);
                     self.settings.clips_dir = Some(folder.to_string_lossy().into_owned());
                     let _ = self.settings.save();
                     self.capture.update_settings(self.settings.clone());
                     self.library = ClipLibrary::scan(self.settings.clips_root());
                 }
             }
+            SettingsAction::OpenClipsFolder => {
+                let dir = self.settings.clips_root();
+                let _ = std::fs::create_dir_all(&dir);
+                open_folder_in_os(&dir);
+            }
             SettingsAction::ResetClipsFolder => {
                 self.settings.clips_dir = None;
                 let _ = self.settings.save();
+                let dir = self.settings.clips_root();
+                let _ = std::fs::create_dir_all(&dir);
                 self.capture.update_settings(self.settings.clone());
-                self.library = ClipLibrary::scan(self.settings.clips_root());
+                self.library = ClipLibrary::scan(dir);
+            }
+            SettingsAction::LaunchUninstaller => {
+                if let Some(uninstaller) = uninstaller_exe_path() {
+                    match Command::new(&uninstaller).spawn() {
+                        Ok(_) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                message: format!("Could not launch Replayo Uninstaller: {err}"),
+                                clip_to_open: None,
+                                expires_at: Instant::now() + Duration::from_secs(7),
+                                is_error: true,
+                            });
+                        }
+                    }
+                } else {
+                    self.toast = Some(ToastNotice {
+                        message: "Replayo Uninstaller is only available for MSI installations."
+                            .to_owned(),
+                        clip_to_open: None,
+                        expires_at: Instant::now() + Duration::from_secs(5),
+                        is_error: true,
+                    });
+                }
             }
             SettingsAction::CheckForUpdates => {
                 let channel = update_channel(&self.settings);
