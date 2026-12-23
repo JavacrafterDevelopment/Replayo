@@ -627,6 +627,8 @@ impl FilmcraftApp {
     /// Renders FilmCraft inside `ui` when embedded inside Replayo.
     pub fn embedded_ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ui_inner(ui, frame);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pump_file_panels(ui.ctx(), frame);
     }
 
     /// Flushes recovery/persistence state when the host application closes.

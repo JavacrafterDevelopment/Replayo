@@ -9,7 +9,7 @@ env:
 
 jobs:
   windows-check:
-    name: Windows Clippy & Tests
+    name: Windows Clippy, Tests & MSI Validation
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,5 +17,15 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p replayo-core -p replayo-capture -p replayo-updater --locked
-      - run: cargo clippy --no-deps -p replayo-core -p replayo-capture -p replayo-updater -p replayo-app --locked -- -D warnings
+      - run: cargo test -p replayo-core -p replayo-capture -p replayo-updater -p replayo-uninstaller --locked
+      - run: cargo clippy --no-deps -p replayo-core -p replayo-capture -p replayo-updater -p replayo-uninstaller -p replayo-app --locked -- -D warnings
+      - name: Build Replayo-Uninstaller and validate WiX MSI definition
+        shell: pwsh
+        run: |
+          cargo build --locked -p replayo-uninstaller --bin Replayo-Uninstaller
+          New-Item -ItemType Directory -Force -Path "dist/ci-stage" | Out-Null
+          Copy-Item "target/debug/Replayo-Uninstaller.exe" "dist/ci-stage/Replayo.exe"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/package-msi.ps1 `
+            -StageDir "dist/ci-stage" `
+            -UninstallerPath "target/debug/Replayo-Uninstaller.exe" `
+            -OutDir "dist/ci-msi"

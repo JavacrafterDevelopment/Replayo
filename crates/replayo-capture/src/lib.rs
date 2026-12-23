@@ -149,9 +149,22 @@ impl CaptureController {
             if let Ok(h) = thread::Builder::new()
                 .name("replayo-capture-main".to_owned())
                 .spawn(move || {
-                    run_capture_coordinator(
-                        shared_c, ring_c, meters_c, mic_c, inbox_c, hk_rx, stop_c,
-                    );
+                    let shared_err = Arc::clone(&shared_c);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        run_capture_coordinator(
+                            shared_c, ring_c, meters_c, mic_c, inbox_c, hk_rx, stop_c,
+                        );
+                    }))
+                    .is_err()
+                    {
+                        push_event(
+                            &shared_err,
+                            CaptureEvent::Error(
+                                "Background capture worker encountered an unexpected error."
+                                    .to_owned(),
+                            ),
+                        );
+                    }
                 })
             {
                 workers.push(h);

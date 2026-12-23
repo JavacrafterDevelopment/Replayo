@@ -380,7 +380,7 @@ mod win {
     use std::ptr;
 
     use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
-    use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+    use windows::Win32::Foundation::{HMODULE, HWND, RECT, RPC_E_CHANGED_MODE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -403,17 +403,17 @@ mod win {
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_SUBTYPE,
         MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-        MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+        MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    use windows::core::Interface;
+    use windows::core::{HRESULT, Interface};
 
     use super::{BgraFrame, VideoEncoder, YuvPlanes};
 
@@ -617,11 +617,16 @@ mod win {
                     .map_err(|e| format!("Context::Map: {e}"))?;
 
                 let row_bytes = (desc.Width as usize) * 4;
-                let mut bgra = vec![0u8; row_bytes * (desc.Height as usize)];
                 let pitch = mapped.RowPitch as usize;
+                if mapped.pData.is_null() || pitch < row_bytes {
+                    // SAFETY: Paired with `Map` above on error path.
+                    unsafe { ctx.Unmap(staging, 0) };
+                    return Err("DXGI staging map returned invalid pointer or pitch".to_owned());
+                }
+                let mut bgra = vec![0u8; row_bytes * (desc.Height as usize)];
                 for y in 0..desc.Height as usize {
-                    // SAFETY: `mapped.pData` is valid for `desc.Height * mapped.RowPitch` bytes
-                    // while mapped.
+                    // SAFETY: `mapped.pData` is non-null and valid for `desc.Height * pitch` bytes
+                    // while mapped, and `pitch >= row_bytes`.
                     let src_row = unsafe {
                         std::slice::from_raw_parts(
                             (mapped.pData as *const u8).add(y * pitch),
@@ -732,6 +737,41 @@ mod win {
         out
     }
 
+    struct ComMfScope {
+        com_uninit: bool,
+        mf_shutdown: bool,
+    }
+
+    impl ComMfScope {
+        fn enter() -> Result<Self, String> {
+            // SAFETY: Initializing COM MTA before calling Media Foundation APIs.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let com_uninit = hr.is_ok() && hr != HRESULT(RPC_E_CHANGED_MODE.0);
+            let mut scope = Self {
+                com_uninit,
+                mf_shutdown: false,
+            };
+            // SAFETY: Standard Media Foundation startup on Windows.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .map_err(|e| format!("MFStartup: {e}"))?;
+            scope.mf_shutdown = true;
+            Ok(scope)
+        }
+    }
+
+    impl Drop for ComMfScope {
+        fn drop(&mut self) {
+            if self.mf_shutdown {
+                // SAFETY: Paired with successful `MFStartup` in `ComMfScope::enter`.
+                let _ = unsafe { MFShutdown() };
+            }
+            if self.com_uninit {
+                // SAFETY: Paired with successful `CoInitializeEx` in `ComMfScope::enter`.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
     pub struct MfH264Encoder {
         transform: IMFTransform,
         width: u32,
@@ -741,7 +781,7 @@ mod win {
         nv12_buf: Vec<u8>,
         out_buf_size: u32,
         provides_samples: bool,
-        com_uninit: bool,
+        _com_mf: ComMfScope,
     }
 
     // SAFETY: `MfH264Encoder` is initialized on COM MTA and only owned/invoked by one capture thread at a time.
@@ -749,13 +789,7 @@ mod win {
 
     impl MfH264Encoder {
         pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
-            // SAFETY: Initializing COM MTA before calling Media Foundation APIs.
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let com_uninit = hr.is_ok();
-
-            // SAFETY: Standard Media Foundation startup on Windows.
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-                .map_err(|e| format!("MFStartup: {e}"))?;
+            let com_mf = ComMfScope::enter()?;
 
             let out_info = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
@@ -777,24 +811,38 @@ mod win {
             .map_err(|e| format!("MFTEnumEx H264: {e}"))?;
 
             if count == 0 || activates.is_null() {
+                if !activates.is_null() {
+                    // SAFETY: Free empty COM array returned by `MFTEnumEx`.
+                    unsafe { CoTaskMemFree(Some(activates as *const c_void)) };
+                }
                 return Err("No synchronous Media Foundation H264 encoder available".to_owned());
             }
 
-            // SAFETY: `MFTEnumEx` guarantees `count` entries in `activates` freed by `CoTaskMemFree`.
-            let slice = unsafe { std::slice::from_raw_parts(activates, count as usize) };
             let mut transform_opt: Option<IMFTransform> = None;
-            for act in slice.iter().flatten() {
-                // SAFETY: Activating enumerated `IMFActivate`.
-                if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                    transform_opt = Some(mft);
-                    break;
+            let mut last_err = "Failed to activate H264 MFT".to_owned();
+            for idx in 0..count as usize {
+                // SAFETY: `MFTEnumEx` allocated `count` `Option<IMFActivate>` entries in `activates`.
+                let act_slot = unsafe { activates.add(idx) };
+                // SAFETY: Taking ownership of each `Option<IMFActivate>` ensures COM Release runs.
+                let act_opt = unsafe { ptr::read(act_slot) };
+                if transform_opt.is_none()
+                    && let Some(act) = act_opt
+                {
+                    // SAFETY: Activating enumerated `IMFActivate`.
+                    match unsafe { act.ActivateObject::<IMFTransform>() } {
+                        Ok(mft) => match configure_mft_types(&mft, width, height, fps, bitrate_kbps)
+                        {
+                            Ok(()) => transform_opt = Some(mft),
+                            Err(err) => last_err = err,
+                        },
+                        Err(err) => last_err = format!("ActivateObject H264 MFT: {err}"),
+                    }
                 }
             }
-            // SAFETY: Free COM array returned by `MFTEnumEx`.
+            // SAFETY: Every `IMFActivate` element was moved out and dropped; now free the COM array.
             unsafe { CoTaskMemFree(Some(activates as *const c_void)) };
 
-            let transform = transform_opt.ok_or("Failed to activate H264 MFT")?;
-            configure_mft_types(&transform, width, height, fps, bitrate_kbps)?;
+            let transform = transform_opt.ok_or(last_err)?;
 
             // SAFETY: Querying required output sample buffer allocation size.
             let out_stream = unsafe { transform.GetOutputStreamInfo(0) }
@@ -816,7 +864,7 @@ mod win {
                 nv12_buf: vec![0u8; (width as usize * height as usize * 3) / 2],
                 out_buf_size,
                 provides_samples,
-                com_uninit,
+                _com_mf: com_mf,
             })
         }
 
@@ -974,15 +1022,6 @@ mod win {
 
         fn backend_name(&self) -> &'static str {
             "mf-h264"
-        }
-    }
-
-    impl Drop for MfH264Encoder {
-        fn drop(&mut self) {
-            if self.com_uninit {
-                // SAFETY: Paired with successful `CoInitializeEx` in `MfH264Encoder::new`.
-                unsafe { CoUninitialize() };
-            }
         }
     }
 

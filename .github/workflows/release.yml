@@ -74,10 +74,10 @@ jobs:
           Write-Host "Resolved release: version=$version tag=$tag channel=$channel"
 
       - name: Run Replayo unit tests
-        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p replayo-core -p replayo-capture -p replayo-updater
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p replayo-core -p replayo-capture -p replayo-updater -p replayo-uninstaller
 
-      - name: Build Replayo.exe (x86_64-pc-windows-msvc release)
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p replayo-app --bin Replayo
+      - name: Build Replayo.exe & Replayo-Uninstaller.exe (x86_64-pc-windows-msvc release)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p replayo-app --bin Replayo -p replayo-uninstaller --bin Replayo-Uninstaller
 
       - name: Package Portable Zip + Launcher Manifest
         shell: pwsh
@@ -92,6 +92,7 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File tools/package-msi.ps1 `
             -StageDir "dist/portable-stage" `
+            -UninstallerPath "target/x86_64-pc-windows-msvc/release/Replayo-Uninstaller.exe" `
             -OutDir "dist" `
             -Version "${{ steps.meta.outputs.version }}"
 

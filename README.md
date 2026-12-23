@@ -15,8 +15,10 @@ A Windows-first Rust game clipping and multi-track recording studio inspired by 
   - `A4` — Dedicated Microphone input
   - Opening any clip in Replayo's embedded FilmCraft tab loads all tracks directly onto a cohesive timeline for editing, mixing, and export inside the same window.
 - **Portable & MSI Installer + Instant Self-Update**:
-  - Portable zip (`Replayo-windows-x64.zip` with `launcher-manifest.json` + SHA-256 verification) compatible with **Javacrafter Launcher** and Replayo's Discord-style startup updater (`updates` branch `update.json`).
-  - Versioned Windows x64 MSI installer (`Replayo-<version>-x64.msi`) via WiX Toolset v5.
+  - Portable zip (`Replayo-windows-x64.zip` with `launcher-manifest.json` + SHA-256 verification) compatible with **Javacrafter Launcher** and Replayo's startup updater (`updates` branch `update.json`).
+  - Versioned Windows x64 MSI installer (`Replayo-<version>-x64.msi`) via WiX Toolset v5:
+    - Defaults project, clip, and recording storage to `Documents\Replayo` (configurable in Settings).
+    - Includes a dedicated built-in Windows uninstaller (`Replayo-Uninstaller.exe`, integrated with Windows Settings -> Apps -> Installed Apps & Start Menu) that deletes all app files, settings, logs, caches, shortcuts, and registry keys while keeping your saved clips & projects safe unless you explicitly opt in to delete them.
 
 ## Credits & Licensing
 

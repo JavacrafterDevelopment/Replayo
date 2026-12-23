@@ -15,17 +15,48 @@
     <Icon Id="ReplayoAppIcon.exe" SourceFile="$(var.RepoRoot)\assets\replayo.ico" />
     <Property Id="ARPPRODUCTICON" Value="ReplayoAppIcon.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/JavacrafterDevelopment/Replayo" />
+    <!-- Hide the generic MSI Apps & Features entry so Windows Settings -> Apps -> Installed Apps
+         uses Replayo's dedicated built-in uninstaller entry below. -->
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="Replayo">
         <Component Id="MainExecutable" Bitness="always64" Guid="27d6d5ab-5a12-4c8d-b2d1-c645a9e13a10">
           <File Id="ReplayoExe" Source="$(var.StageDir)\Replayo.exe" KeyPath="yes" />
         </Component>
+        <Component Id="UninstallerExecutable" Bitness="always64" Guid="8b4d2a19-3e61-4f88-9c12-1a5f7c2e9d04">
+          <File Id="ReplayoUninstallerExe" Source="$(var.StageDir)\Replayo-Uninstaller.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="MsiMarkerComponent" Bitness="always64" Guid="5e19a0b4-c21f-4d30-883e-6a7f90d1e2b8">
+          <File Id="MsiInstallMarker" Source="$(var.StageDir)\msi-install.marker" KeyPath="yes" />
+          <RemoveFile Id="RemoveLeftoverInstallFiles" Name="*" On="uninstall" />
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        </Component>
         <Component Id="LegalFiles" Bitness="always64" Guid="40b84fe1-7288-460a-a2d2-8a4f2ce11b02">
           <File Id="LicenseMitFile" Source="$(var.RepoRoot)\vendor\filmcraft\LICENSE-MIT" KeyPath="yes" />
           <File Id="LicenseApacheFile" Source="$(var.RepoRoot)\vendor\filmcraft\LICENSE-APACHE" />
           <File Id="AttributionFile" Source="$(var.RepoRoot)\vendor\filmcraft\ATTRIBUTION.md" />
           <File Id="NoticeFile" Source="$(var.RepoRoot)\vendor\filmcraft\NOTICE" />
+        </Component>
+        <Component Id="InstallRegistryComponent" Bitness="always64" Guid="f3a18d72-64b9-4e1a-b7c5-9d2e41f80a36">
+          <RegistryKey Root="HKLM" Key="Software\JavacrafterDevelopment\Replayo" ForceDeleteOnUninstall="yes">
+            <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
+            <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" />
+            <RegistryValue Name="InstallMode" Type="string" Value="msi" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Replayo" ForceDeleteOnUninstall="yes">
+            <RegistryValue Name="DisplayName" Type="string" Value="Replayo" />
+            <RegistryValue Name="DisplayVersion" Type="string" Value="$(var.ProductVersion)" />
+            <RegistryValue Name="Publisher" Type="string" Value="JavacrafterDevelopment" />
+            <RegistryValue Name="DisplayIcon" Type="string" Value="[INSTALLFOLDER]Replayo.exe,0" />
+            <RegistryValue Name="InstallLocation" Type="string" Value="[INSTALLFOLDER]" />
+            <RegistryValue Name="UninstallString" Type="string" Value='"[INSTALLFOLDER]Replayo-Uninstaller.exe" --from-arp' />
+            <RegistryValue Name="QuietUninstallString" Type="string" Value='"[INSTALLFOLDER]Replayo-Uninstaller.exe" --silent' />
+            <RegistryValue Name="URLInfoAbout" Type="string" Value="https://github.com/JavacrafterDevelopment/Replayo" />
+            <RegistryValue Name="NoModify" Type="integer" Value="1" />
+            <RegistryValue Name="NoRepair" Type="integer" Value="1" />
+          </RegistryKey>
         </Component>
       </Directory>
     </StandardDirectory>
@@ -38,6 +69,13 @@
               Name="Replayo"
               Description="Game clipping and multi-track recording studio"
               Target="[#ReplayoExe]"
+              WorkingDirectory="INSTALLFOLDER"
+              Icon="ReplayoAppIcon.exe" />
+          <Shortcut
+              Id="StartMenuUninstallShortcut"
+              Name="Uninstall Replayo"
+              Description="Uninstall Replayo and choose whether to keep saved clips and projects"
+              Target="[#ReplayoUninstallerExe]"
               WorkingDirectory="INSTALLFOLDER"
               Icon="ReplayoAppIcon.exe" />
           <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
@@ -59,9 +97,26 @@
       </Component>
     </StandardDirectory>
 
+    <CustomAction
+        Id="CleanupAppDataOnUninstall"
+        FileRef="ReplayoUninstallerExe"
+        ExeCommand='--cleanup-only --install-dir "[INSTALLFOLDER]"'
+        Execute="immediate"
+        Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom
+          Action="CleanupAppDataOnUninstall"
+          Before="RemoveFiles"
+          Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT REPLAYO_SKIP_CA' />
+    </InstallExecuteSequence>
+
     <Feature Id="ProductFeature" Title="Replayo" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="UninstallerExecutable" />
+      <ComponentRef Id="MsiMarkerComponent" />
       <ComponentRef Id="LegalFiles" />
+      <ComponentRef Id="InstallRegistryComponent" />
       <ComponentRef Id="StartMenuShortcutComponent" />
       <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>

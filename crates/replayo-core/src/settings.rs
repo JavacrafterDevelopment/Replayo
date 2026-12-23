@@ -232,6 +232,12 @@ impl ReplayoSettings {
             .unwrap_or_else(default_clips_dir)
     }
 
+    /// Folder where FilmCraft projects and clip bundles are stored by default.
+    /// Defaults to `Documents/Replayo` for MSI installs (or user-configured location).
+    pub fn projects_root(&self) -> PathBuf {
+        self.clips_root()
+    }
+
     pub fn load() -> Self {
         let path = settings_path();
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -252,6 +258,12 @@ impl ReplayoSettings {
     }
 }
 
+/// Marker file placed inside the MSI installation directory by `Replayo.wxs`.
+pub const MSI_INSTALL_MARKER: &str = "msi-install.marker";
+
+/// Dedicated Windows uninstaller executable installed alongside `Replayo.exe` by the MSI.
+pub const UNINSTALLER_EXE_NAME: &str = "Replayo-Uninstaller.exe";
+
 /// Directory containing the running Replayo executable.
 pub fn app_dir() -> PathBuf {
     std::env::current_exe()
@@ -260,14 +272,32 @@ pub fn app_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// True when running from a writable portable folder (such as Javacrafter Launcher) rather than a
-/// read-only Program Files MSI install.
-pub fn is_portable_install() -> bool {
-    let dir = app_dir();
-    if dir.join("launcher-manifest.json").exists() || dir.join("portable.txt").exists() {
+/// Returns true when `dir` represents a Windows MSI installation rather than a portable zip folder.
+pub fn is_msi_install_in_dir(dir: &Path) -> bool {
+    if dir.join(MSI_INSTALL_MARKER).exists() || dir.join(UNINSTALLER_EXE_NAME).exists() {
         return true;
     }
-    is_dir_writable(&dir)
+    if dir.join("launcher-manifest.json").exists() || dir.join("portable.txt").exists() {
+        return false;
+    }
+    !is_dir_writable(dir)
+}
+
+/// True when Replayo was installed via the Windows MSI installer (even if launched as Administrator).
+pub fn is_msi_install() -> bool {
+    is_msi_install_in_dir(&app_dir())
+}
+
+/// True when running from a writable portable folder (such as Javacrafter Launcher) rather than a
+/// Windows MSI installation.
+pub fn is_portable_install() -> bool {
+    !is_msi_install()
+}
+
+/// Returns the path to `Replayo-Uninstaller.exe` if present next to the running executable.
+pub fn uninstaller_exe_path() -> Option<PathBuf> {
+    let candidate = app_dir().join(UNINSTALLER_EXE_NAME);
+    candidate.exists().then_some(candidate)
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -295,15 +325,22 @@ pub fn settings_path() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
-/// Default folder where Replayo stores captured clips, recordings, and multi-track FilmCraft projects.
-pub fn default_clips_dir() -> PathBuf {
-    if is_portable_install() {
-        return app_data_dir().join("clips");
+/// Resolves the default clips and projects directory for a given install mode and Documents root.
+pub fn default_clips_dir_for(is_msi: bool, document_dir: Option<PathBuf>, app_data: PathBuf) -> PathBuf {
+    if !is_msi {
+        return app_data.join("clips");
     }
-    dirs::video_dir()
-        .or_else(dirs::document_dir)
-        .unwrap_or_else(app_data_dir)
-        .join("Replayo")
+    document_dir.unwrap_or(app_data).join("Replayo")
+}
+
+/// Default folder where Replayo stores captured clips, recordings, and multi-track FilmCraft projects.
+/// MSI installations default to `Documents/Replayo`; portable installs default to `<exe_dir>/data/clips`.
+pub fn default_clips_dir() -> PathBuf {
+    default_clips_dir_for(
+        is_msi_install(),
+        dirs::document_dir().or_else(dirs::home_dir),
+        app_data_dir(),
+    )
 }
 
 #[cfg(test)]
@@ -330,5 +367,29 @@ mod tests {
         let (w, h) = ResolutionPreset::Fhd1080p.resolve(3440, 1440);
         assert_eq!(w % 2, 0);
         assert_eq!(h % 2, 0);
+    }
+
+    #[test]
+    fn msi_marker_overrides_writable_dir_and_uses_documents_replayo() {
+        let dir = std::env::temp_dir().join(format!("replayo_msi_detect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(!is_msi_install_in_dir(&dir), "writable dir without marker is portable");
+        fs::write(dir.join(MSI_INSTALL_MARKER), "mode=msi\n").unwrap();
+        assert!(is_msi_install_in_dir(&dir), "marker forces MSI mode even when writable");
+
+        let docs = PathBuf::from("/Users/Gamer/Documents");
+        let app_data = PathBuf::from("/Users/Gamer/AppData/Local/Replayo");
+        assert_eq!(
+            default_clips_dir_for(true, Some(docs), app_data.clone()),
+            PathBuf::from("/Users/Gamer/Documents/Replayo")
+        );
+        assert_eq!(
+            default_clips_dir_for(false, Some(PathBuf::from("/Users/Gamer/Documents")), app_data),
+            PathBuf::from("/Users/Gamer/AppData/Local/Replayo/clips")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

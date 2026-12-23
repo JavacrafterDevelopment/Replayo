@@ -3,21 +3,24 @@
 
 use egui::{Button, Color32, CornerRadius, RichText, ScrollArea, Slider, Ui};
 use replayo_core::settings::{
-    CustomGameRule, ReplayoSettings, ResolutionPreset, default_clips_dir, is_portable_install,
+    CustomGameRule, ReplayoSettings, ResolutionPreset, default_clips_dir, is_msi_install,
+    is_portable_install, uninstaller_exe_path,
 };
 use replayo_updater::UpdateState;
 
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_VIOLET, BG_CARD_ALT, BG_ELEVATED, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, card_frame, pill_badge,
+    ACCENT_AMBER, ACCENT_CRIMSON, ACCENT_CYAN, ACCENT_GREEN, ACCENT_VIOLET, BG_CARD_ALT,
+    BG_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame, pill_badge,
 };
 
 pub enum SettingsAction {
     Changed,
     BrowseClipsFolder,
+    OpenClipsFolder,
     ResetClipsFolder,
     CheckForUpdates,
     InstallAvailableUpdate,
+    LaunchUninstaller,
 }
 
 #[derive(Default)]
@@ -477,11 +480,26 @@ fn show_storage_card(
     action: &mut Option<SettingsAction>,
 ) {
     card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Projects, Clips & Recordings Folder")
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let badge = if is_msi_install() {
+                    "MSI DEFAULT: DOCUMENTS\\REPLAYO"
+                } else {
+                    "PORTABLE STORAGE"
+                };
+                pill_badge(ui, badge, ACCENT_CYAN);
+            });
+        });
         ui.label(
-            RichText::new("Clips & Recordings Folder")
-                .size(15.5)
-                .strong()
-                .color(TEXT_PRIMARY),
+            RichText::new("Clips, full recordings, separated audio stems, and FilmCraft .fcproj projects are saved here.")
+                .size(11.5)
+                .color(TEXT_MUTED),
         );
         ui.add_space(6.0);
         let root = settings.clips_root();
@@ -490,13 +508,23 @@ fn show_storage_card(
             ui.label(RichText::new(root.to_string_lossy()).monospace().color(TEXT_PRIMARY));
             if ui
                 .add(
-                    Button::new("Browse...")
+                    Button::new("Change Location...")
                         .fill(BG_ELEVATED)
                         .corner_radius(CornerRadius::same(6)),
                 )
                 .clicked()
             {
                 *action = Some(SettingsAction::BrowseClipsFolder);
+            }
+            if ui
+                .add(
+                    Button::new("Open Folder")
+                        .fill(BG_CARD_ALT)
+                        .corner_radius(CornerRadius::same(6)),
+                )
+                .clicked()
+            {
+                *action = Some(SettingsAction::OpenClipsFolder);
             }
             if root != def && ui.button("Reset Default").clicked() {
                 *action = Some(SettingsAction::ResetClipsFolder);
@@ -666,6 +694,31 @@ fn show_updates_card(
                 }
             }
         });
+
+        if is_msi_install() && uninstaller_exe_path().is_some() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("MSI Uninstall: removes Replayo and all app data while keeping clips unless you choose to delete them.")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Uninstall Replayo...").color(Color32::WHITE))
+                                .fill(ACCENT_CRIMSON)
+                                .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                    {
+                        *action = Some(SettingsAction::LaunchUninstaller);
+                    }
+                });
+            });
+        }
     });
     dirty
 }
