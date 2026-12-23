@@ -8,12 +8,13 @@ mod dashboard;
 mod editor_view;
 mod filmcraft_audio;
 mod filmcraft_audio_in;
+mod filmcraft_host;
 mod settings_view;
 mod theme;
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,9 +23,8 @@ use chrono::TimeZone;
 use craft::gpu::startup::{self, Mode};
 use eframe::egui_wgpu::WgpuSetup;
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
-use filmcraft_engine::Session;
-use filmcraft_engine::autosave::AutosaveConfig;
-use filmcraft_ui_egui::FilmcraftApp;
+use replayo_capture::audio_capture::{list_input_devices, prime_audio_host};
+use replayo_capture::single_instance::{self, Launch};
 use replayo_capture::{CaptureController, CaptureEvent, CaptureMode, CaptureStatus};
 use replayo_core::library::{ClipEntry, ClipLibrary};
 use replayo_core::settings::{
@@ -39,6 +39,7 @@ use serde_json::json;
 use crate::capture_studio::{CaptureStudioState, StudioAction, show_capture_studio};
 use crate::dashboard::{DashboardAction, DashboardState, show_dashboard};
 use crate::editor_view::{EditorAction, EditorHostState, load_clip_into_filmcraft, show_editor_view};
+use crate::filmcraft_host::{FilmcraftHost, limit_decoder_memory};
 use crate::settings_view::{SettingsAction, SettingsViewState, show_settings_view};
 use crate::theme::{
     apply_theme_preference, format_duration, install_replayo_themes, palette, pill_badge,
@@ -86,6 +87,12 @@ impl SharedUpdateProgress {
     }
 }
 
+/// Results of the disk and audio-device scans that run while the window is already on screen.
+enum StartupScan {
+    Library(ClipLibrary),
+    Microphones(Vec<String>),
+}
+
 struct ReplayoApp {
     tab: AppTab,
     show_splash: bool,
@@ -94,7 +101,13 @@ struct ReplayoApp {
     settings: ReplayoSettings,
     library: ClipLibrary,
     capture: CaptureController,
-    filmcraft: FilmcraftApp,
+    /// Pending startup scans; `None` once they are in or a newer library scan replaced them.
+    startup_scan: Option<Receiver<StartupScan>>,
+    filmcraft: FilmcraftHost,
+    /// The clip the editor tab loads next.
+    clip_to_edit: Option<ClipEntry>,
+    /// The editor tab has painted its "opening" message, so creating the editor may block.
+    editor_notice_shown: bool,
     dashboard_state: DashboardState,
     studio_state: CaptureStudioState,
     editor_state: EditorHostState,
@@ -111,20 +124,18 @@ fn main() -> eframe::Result {
     let logs_dir = app_data_dir().join("logs");
     craft::platform::logs::crash::install("Replayo", APP_VERSION, Some(logs_dir));
 
-    cleanup_after_update();
     let args: Vec<String> = std::env::args().collect();
     let just_updated = args.iter().any(|a| a == "--updated");
+    let _instance = match single_instance::claim(just_updated) {
+        Launch::Start(guard) => guard,
+        Launch::AlreadyRunning => return Ok(()),
+    };
+    cleanup_after_update();
     let forced_mode = parse_graphics_arg(&args);
 
-    let _hw_decoders = filmcraft_platform::register();
+    limit_decoder_memory();
     register_gpu_frame_renderer();
-
-    let fonts_dir = app_data_dir().join("Fonts");
-    let fonts = craft::font_catalog::app::AppFonts {
-        dirs: vec![fonts_dir],
-        ..Default::default()
-    };
-    filmcraft_ui_egui::framework::start_font_catalog(fonts);
+    start_font_catalog();
 
     let settings = ReplayoSettings::load();
     let _ = std::fs::create_dir_all(settings.clips_root());
@@ -167,6 +178,39 @@ fn main() -> eframe::Result {
     ));
     show_startup_error_dialog(&err.to_string());
     Err(err)
+}
+
+/// Indexes the bundled fonts while the window and graphics device are being created. The editor
+/// framework waits for it if it needs the catalog first.
+fn start_font_catalog() {
+    let start = || {
+        filmcraft_ui_egui::framework::start_font_catalog(craft::font_catalog::app::AppFonts {
+            dirs: vec![app_data_dir().join("Fonts")],
+            ..Default::default()
+        });
+    };
+    if thread::Builder::new()
+        .name("replayo-font-catalog".to_owned())
+        .spawn(start)
+        .is_err()
+    {
+        start();
+    }
+}
+
+/// Reads the clip library and lists microphones off the UI thread: a large or cloud-synced clips
+/// folder and slow audio drivers must not hold back the window.
+fn spawn_startup_scan(clips_root: PathBuf, ctx: egui::Context) -> Receiver<StartupScan> {
+    let (tx, rx) = channel();
+    let _ = thread::Builder::new()
+        .name("replayo-startup-scan".to_owned())
+        .spawn(move || {
+            let _ = tx.send(StartupScan::Library(ClipLibrary::scan(clips_root)));
+            ctx.request_repaint();
+            let _ = tx.send(StartupScan::Microphones(list_input_devices()));
+            ctx.request_repaint();
+        });
+    rx
 }
 
 fn parse_graphics_arg(args: &[String]) -> Option<Mode> {
@@ -268,6 +312,7 @@ fn create_replayo_app(
     {
         log::warn!("FilmCraft UI framework install note: {err}");
     }
+    filmcraft_ui_egui::i18n::install_system_fonts(&cc.egui_ctx);
 
     cc.egui_ctx.on_end_pass(
         "display-color",
@@ -276,47 +321,23 @@ fn create_replayo_app(
         }),
     );
 
-    let mut session = Session::default();
-    let fc_data = app_data_dir().join("filmcraft_autosave");
-    let mut autosave_cfg = AutosaveConfig::new(fc_data);
-    autosave_cfg.local_offset = local_offset;
-    let _ = session.start_autosave(autosave_cfg);
-    session.voiceover.input = Some(Box::new(filmcraft_audio_in::CpalIn::new(
-        &session.prefs.audio_hardware.device_class,
-    )));
-    session.memory_probe = Some(filmcraft_platform::memory::available_physical_memory);
-
-    let mut filmcraft = FilmcraftApp::new_embedded(session, &cc.egui_ctx).with_file_panels(panels);
-    filmcraft.disable_updates();
-    filmcraft.set_embedded_theme_mode(theme_mode_str(settings.theme));
-    if let Some(rs) = cc.wgpu_render_state.clone() {
-        filmcraft.set_wgpu(rs);
-    }
-    if let Ok(audio_out) = catch_unwind(AssertUnwindSafe(filmcraft_audio::CpalOut::new)) {
-        filmcraft.audio = Some(Box::new(audio_out));
-    } else {
-        log::warn!("Audio output initialization panicked; FilmCraft playback will run silently.");
-    }
-    let doc_rate = filmcraft
-        .session
-        .active_sequence()
-        .map(|s| s.settings.sample_rate);
-    let hw_prefs = filmcraft.session.prefs.audio_hardware.clone();
-    if let Ok(scrub_out) =
-        catch_unwind(AssertUnwindSafe(|| filmcraft_audio::CpalScrubOut::new(&hw_prefs, doc_rate)))
-    {
-        filmcraft.scrub_out = Some(Box::new(scrub_out));
-    } else {
-        log::warn!("Audio scrub initialization panicked; scrubbing will run silently.");
+    if let Some(rs) = &cc.wgpu_render_state {
+        // wgpu panics on an uncaptured device error by default.
+        rs.device.on_uncaptured_error(Arc::new(|err: eframe::wgpu::Error| {
+            log::error!("GPU error: {err}");
+        }));
     }
 
-    let library = ClipLibrary::scan(settings.clips_root());
+    prime_audio_host();
+    let startup_scan = spawn_startup_scan(settings.clips_root(), cc.egui_ctx.clone());
+    let library = ClipLibrary {
+        root: settings.clips_root(),
+        clips: Vec::new(),
+    };
     let capture = CaptureController::start(settings.clone());
     let studio_state = CaptureStudioState {
-        visible_windows: catch_unwind(AssertUnwindSafe(|| capture.list_windows()))
-            .unwrap_or_default(),
-        input_devices: catch_unwind(AssertUnwindSafe(|| capture.list_microphones()))
-            .unwrap_or_default(),
+        visible_windows: Vec::new(),
+        input_devices: Vec::new(),
     };
 
     let logo_tex = load_logo_texture(&cc.egui_ctx);
@@ -356,7 +377,10 @@ fn create_replayo_app(
         settings,
         library,
         capture,
-        filmcraft,
+        startup_scan: Some(startup_scan),
+        filmcraft: FilmcraftHost::new(panels, cc.wgpu_render_state.clone()),
+        clip_to_edit: None,
+        editor_notice_shown: false,
         dashboard_state: DashboardState::new(&cc.egui_ctx),
         studio_state,
         editor_state: EditorHostState::default(),
@@ -442,15 +466,22 @@ fn spawn_update_install(
 
 impl eframe::App for ReplayoApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        self.filmcraft.embedded_active = !self.show_splash && self.tab == AppTab::Editor;
-        self.filmcraft.embedded_raw_input(ctx, raw_input);
+        let active = !self.show_splash && self.tab == AppTab::Editor;
+        if let Some(editor) = self.filmcraft.opened() {
+            editor.embedded_active = active;
+            editor.embedded_raw_input(ctx, raw_input);
+        } else {
+            filmcraft_ui_egui::framework::before_input_without_editor(ctx);
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme_preference(ctx, self.settings.theme);
-        self.filmcraft
-            .set_embedded_theme_mode(theme_mode_str(self.settings.theme));
-        self.filmcraft.embedded_logic(ctx);
+        self.filmcraft.set_theme(self.settings.theme);
+        if let Some(editor) = self.filmcraft.opened() {
+            editor.embedded_logic(ctx);
+        }
+        self.poll_startup_scan();
         self.process_capture_events();
         self.process_update_state(ctx);
 
@@ -510,11 +541,7 @@ impl eframe::App for ReplayoApp {
                         }
                     }
                     AppTab::Editor => {
-                        if let Some(act) =
-                            show_editor_view(ui, frame, &mut self.filmcraft, &mut self.editor_state)
-                        {
-                            self.handle_editor_action(act);
-                        }
+                        self.show_editor_tab(ui, frame);
                     }
                     AppTab::Settings => {
                         if let Some(act) = show_settings_view(
@@ -534,12 +561,74 @@ impl eframe::App for ReplayoApp {
     }
 
     fn on_exit(&mut self) {
-        self.filmcraft.embedded_on_exit();
+        if let Some(editor) = self.filmcraft.opened() {
+            editor.embedded_on_exit();
+        }
         let _ = self.settings.save();
     }
 }
 
 impl ReplayoApp {
+    fn poll_startup_scan(&mut self) {
+        while let Some(Ok(scan)) = self.startup_scan.as_ref().map(Receiver::try_recv) {
+            match scan {
+                StartupScan::Library(mut found) => {
+                    // Keep clips saved while the scan ran, listed once.
+                    let mut clips = std::mem::take(&mut self.library.clips);
+                    found
+                        .clips
+                        .retain(|c| clips.iter().all(|known| known.id != c.id));
+                    clips.append(&mut found.clips);
+                    self.library.clips = clips;
+                }
+                StartupScan::Microphones(names) => {
+                    self.studio_state.input_devices = names;
+                    self.startup_scan = None;
+                }
+            }
+        }
+    }
+
+    fn rescan_library(&mut self) {
+        // An unfinished startup scan of the old folder must not land on top of this one.
+        if self.startup_scan.take().is_some() {
+            self.studio_state.input_devices = self.capture.list_microphones();
+        }
+        self.library = ClipLibrary::scan(self.settings.clips_root());
+    }
+
+    /// The first visit creates the editor, which blocks for a moment: paint a notice first.
+    fn show_editor_tab(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.filmcraft.opened().is_none() && !self.editor_notice_shown {
+            self.editor_notice_shown = true;
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Opening FilmCraft Editor...")
+                        .size(16.0)
+                        .color(palette(ui.ctx()).text_secondary),
+                );
+            });
+            ui.ctx().request_repaint();
+            return;
+        }
+        let editor = self.filmcraft.open(ui.ctx(), self.settings.theme);
+        if let Some(clip) = self.clip_to_edit.take()
+            && let Err(err) = load_clip_into_filmcraft(editor, &mut self.editor_state, clip)
+        {
+            self.tab = AppTab::Dashboard;
+            self.toast = Some(ToastNotice {
+                message: format!("Could not open clip in FilmCraft: {err}"),
+                clip_to_open: None,
+                expires_at: Instant::now() + Duration::from_secs(7),
+                is_error: true,
+            });
+            return;
+        }
+        if let Some(act) = show_editor_view(ui, frame, editor, &mut self.editor_state) {
+            self.handle_editor_action(act);
+        }
+    }
+
     fn process_capture_events(&mut self) {
         for ev in self.capture.drain_events() {
             match ev {
@@ -886,8 +975,7 @@ impl ReplayoApp {
             if ui.add(theme_btn).clicked() {
                 self.settings.theme = self.settings.theme.next();
                 apply_theme_preference(ui.ctx(), self.settings.theme);
-                self.filmcraft
-                    .set_embedded_theme_mode(theme_mode_str(self.settings.theme));
+                self.filmcraft.set_theme(self.settings.theme);
                 let _ = self.settings.save();
             }
             ui.add_space(6.0);
@@ -1031,17 +1119,8 @@ impl ReplayoApp {
     }
 
     fn open_clip_in_editor(&mut self, clip: ClipEntry) {
-        match load_clip_into_filmcraft(&mut self.filmcraft, &mut self.editor_state, clip) {
-            Ok(()) => self.tab = AppTab::Editor,
-            Err(err) => {
-                self.toast = Some(ToastNotice {
-                    message: format!("Could not open clip in FilmCraft: {err}"),
-                    clip_to_open: None,
-                    expires_at: Instant::now() + Duration::from_secs(7),
-                    is_error: true,
-                });
-            }
-        }
+        self.clip_to_edit = Some(clip);
+        self.tab = AppTab::Editor;
     }
 
     fn handle_dashboard_action(&mut self, action: DashboardAction) {
@@ -1066,7 +1145,7 @@ impl ReplayoApp {
             }
             DashboardAction::OpenFolder(path) => open_folder_in_os(&path),
             DashboardAction::RefreshLibrary => {
-                self.library = ClipLibrary::scan(self.settings.clips_root());
+                self.rescan_library();
             }
         }
     }
@@ -1098,7 +1177,10 @@ impl ReplayoApp {
                 }
             }
             EditorAction::SaveFilmcraftProject => {
-                let res = self.filmcraft.session.execute("file.save", json!({}));
+                let Some(editor) = self.filmcraft.opened() else {
+                    return;
+                };
+                let res = editor.session.execute("file.save", json!({}));
                 if res.is_err() {
                     let projects_dir = self.settings.projects_root();
                     let _ = std::fs::create_dir_all(&projects_dir);
@@ -1108,8 +1190,7 @@ impl ReplayoApp {
                         .set_file_name("replayo-edit.fcproj")
                         .save_file()
                     {
-                        let _ = self
-                            .filmcraft
+                        let _ = editor
                             .session
                             .execute("file.saveAs", json!({ "path": path }));
                     }
@@ -1122,8 +1203,7 @@ impl ReplayoApp {
         match action {
             SettingsAction::Changed => {
                 apply_theme_preference(ctx, self.settings.theme);
-                self.filmcraft
-                    .set_embedded_theme_mode(theme_mode_str(self.settings.theme));
+                self.filmcraft.set_theme(self.settings.theme);
                 let _ = self.settings.save();
                 self.capture.update_settings(self.settings.clone());
             }
@@ -1138,7 +1218,7 @@ impl ReplayoApp {
                     self.settings.clips_dir = Some(folder.to_string_lossy().into_owned());
                     let _ = self.settings.save();
                     self.capture.update_settings(self.settings.clone());
-                    self.library = ClipLibrary::scan(self.settings.clips_root());
+                    self.rescan_library();
                 }
             }
             SettingsAction::OpenClipsFolder => {
@@ -1152,7 +1232,7 @@ impl ReplayoApp {
                 let dir = self.settings.clips_root();
                 let _ = std::fs::create_dir_all(&dir);
                 self.capture.update_settings(self.settings.clone());
-                self.library = ClipLibrary::scan(dir);
+                self.rescan_library();
             }
             SettingsAction::LaunchUninstaller => {
                 if let Some(uninstaller) = uninstaller_exe_path() {

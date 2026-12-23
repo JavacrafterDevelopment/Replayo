@@ -399,7 +399,7 @@ mod win {
         SelectObject,
     };
     use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+        CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_SUBTYPE,
         MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
@@ -412,6 +412,7 @@ mod win {
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::{HRESULT, Interface};
 
@@ -1035,6 +1036,17 @@ mod win {
         let frame_size = (u64::from(width) << 32) | u64::from(height);
         let frame_rate = (u64::from(fps.max(1)) << 32) | 1u64;
 
+        // One keyframe a second. The replay buffer can only drop whole keyframe groups, so an encoder
+        // left to choose its own (possibly very long) group would keep old video in memory.
+        if let Ok(codec) = transform.cast::<ICodecAPI>() {
+            // SAFETY: `codec` is a valid interface and both arguments outlive the call.
+            if let Err(err) = unsafe {
+                codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps.max(1)))
+            } {
+                log::warn!("H264 encoder did not accept a keyframe interval: {err}");
+            }
+        }
+
         // SAFETY: Creating Media Foundation output media type.
         let out_type = unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType: {e}"))?;
         // SAFETY: Setting standard video attributes on output `IMFMediaType`.
@@ -1093,6 +1105,25 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::{BgraScaler, CraftH264Encoder, VideoEncoder, downscale_bgra_to_rgba};
+
+    #[cfg(windows)]
+    #[test]
+    fn media_foundation_encoder_emits_a_keyframe_every_second() {
+        let (w, h, fps) = (640u32, 360u32, 30u32);
+        let Ok(mut enc) = super::win::MfH264Encoder::new(w, h, fps, 4_000) else {
+            eprintln!("Media Foundation H264 is not available here; nothing to check");
+            return;
+        };
+        let mut packets = Vec::new();
+        for i in 0..fps * 5 {
+            let mut yuv = super::blank_yuv(w, h);
+            yuv.y.fill((i % 200) as u8 + 20);
+            packets.extend(enc.encode_yuv(&yuv, i64::from(i) * 3_000, 3_000).expect("encode"));
+        }
+        packets.extend(enc.flush(3_000));
+        let keyframes = packets.iter().filter(|p| p.keyframe).count();
+        assert!(keyframes >= 4, "{keyframes} keyframes in {} packets", packets.len());
+    }
 
     #[test]
     fn scaler_and_craft_h264_encoder_produce_keyframe_and_avcc() {

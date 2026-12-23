@@ -5,6 +5,7 @@ pub mod audio_capture;
 pub mod game_detect;
 pub mod hotkeys;
 pub mod ring;
+pub mod single_instance;
 pub mod video_capture;
 
 use std::collections::VecDeque;
@@ -462,8 +463,12 @@ fn run_capture_coordinator(
         }
     }
 
+    // Save an active recording first: the process ends once this thread does, and closing the
+    // audio devices can stall.
+    if let Some(saving) = finish_active_recording(&shared) {
+        let _ = saving.join();
+    }
     rt.audio_handle = None;
-    finish_active_recording(&shared);
 }
 
 fn handle_control_messages(
@@ -511,7 +516,9 @@ fn handle_control_messages(
             }
             ControlMsg::SaveClip => spawn_clip_writer(Arc::clone(shared), Arc::clone(ring)),
             ControlMsg::StartRecording => start_plain_recording(shared, rt.now_ms()),
-            ControlMsg::StopRecording => finish_active_recording(shared),
+            ControlMsg::StopRecording => {
+                finish_active_recording(shared);
+            }
             ControlMsg::ToggleRecording => {
                 let is_rec = shared.lock().is_ok_and(|st| st.recording.is_some());
                 if is_rec {
@@ -807,21 +814,15 @@ fn start_plain_recording(shared: &Mutex<SharedState>, now_ms: u64) {
     }
 }
 
-fn finish_active_recording(shared: &Arc<Mutex<SharedState>>) {
-    let sess = {
-        let Ok(mut st) = shared.lock() else {
-            return;
-        };
-        st.recording.take()
-    };
-    let Some(rec) = sess else {
-        return;
-    };
+/// Takes the active recording, if any, and saves it on the returned thread.
+fn finish_active_recording(shared: &Arc<Mutex<SharedState>>) -> Option<JoinHandle<()>> {
+    let rec = shared.lock().ok()?.recording.take()?;
     let shared_c = Arc::clone(shared);
-    let _ = thread::Builder::new()
+    thread::Builder::new()
         .name("replayo-rec-finalize".to_owned())
         .spawn(move || match rec.finish() {
             Ok(entry) => push_event(&shared_c, CaptureEvent::RecordingSaved(entry)),
             Err(err) => push_event(&shared_c, CaptureEvent::Error(err)),
-        });
+        })
+        .ok()
 }

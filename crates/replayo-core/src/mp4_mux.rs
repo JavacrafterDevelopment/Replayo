@@ -68,6 +68,105 @@ pub fn annexb_to_avcc(annexb: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
     (avcc, sps_list, pps_list)
 }
 
+/// Ticks per second of [`EncodedVideoPacket::duration_ticks`] as produced by the capture encoders.
+pub const CAPTURE_TIMESCALE: u32 = 90_000;
+
+/// Writes an MP4 incrementally: video packets go straight to disk as they are encoded, so a long
+/// recording needs only the sample index in RAM instead of the whole encoded stream.
+pub struct ClipMuxer {
+    mux: Mp4Writer<File>,
+    video_track: usize,
+    video_samples: u64,
+}
+
+impl ClipMuxer {
+    pub fn create(
+        out_path: &Path,
+        width: u16,
+        height: u16,
+        timescale: u32,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+    ) -> Result<Self, String> {
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(out_path)
+            .map_err(|e| format!("failed to open {}: {e}", out_path.display()))?;
+        let mut mux = Mp4Writer::new(file, WriterOptions::new(Brand::Mp4))
+            .map_err(|e| format!("Mp4Writer init failed: {e}"))?;
+        let entry = SampleEntry::avc(AvcConfig::new(vec![sps], vec![pps], 4), width, height);
+        let video_track = mux
+            .add_track(TrackConfig::new(entry, timescale))
+            .map_err(|e| format!("add video track failed: {e}"))?;
+        Ok(Self { mux, video_track, video_samples: 0 })
+    }
+
+    pub fn write_video(&mut self, pkt: &EncodedVideoPacket) -> Result<(), String> {
+        self.mux
+            .write_sample(
+                self.video_track,
+                WriteSample {
+                    data: &pkt.avcc_data,
+                    duration: pkt.duration_ticks.max(1),
+                    composition_offset: 0,
+                    is_sync: pkt.keyframe,
+                },
+            )
+            .map_err(|e| format!("write video sample failed: {e}"))?;
+        self.video_samples += 1;
+        Ok(())
+    }
+
+    /// Finishes the file. `next_audio` yields consecutive interleaved 48 kHz stereo blocks until it
+    /// returns an empty one; a file whose first block is empty gets no audio track.
+    pub fn finish(mut self, mut next_audio: impl FnMut() -> Result<Vec<f32>, String>) -> Result<(), String> {
+        if self.video_samples == 0 {
+            return Err("cannot mux an MP4 with zero video frames".into());
+        }
+        let mut block = next_audio()?;
+        if block.len() >= 2 {
+            let mut enc = AacEncoder::new(AacEncoderConfig::cbr(48_000, 2, 192_000))
+                .map_err(|e| format!("AAC encoder init failed: {e}"))?;
+            let entry = SampleEntry::aac(enc.audio_specific_config(), 2, 48_000);
+            let mut cfg = TrackConfig::new(entry, 48_000);
+            cfg.media_start = Some(i64::from(enc.priming_samples()));
+            let track = self
+                .mux
+                .add_track(cfg)
+                .map_err(|e| format!("add audio track failed: {e}"))?;
+            while block.len() >= 2 {
+                for frames in block.chunks(2048) {
+                    let (left, right): (Vec<f32>, Vec<f32>) =
+                        frames.as_chunks::<2>().0.iter().map(|&[l, r]| (l, r)).unzip();
+                    for au in enc.encode(&[&left, &right]) {
+                        self.write_audio(track, &au)?;
+                    }
+                }
+                block = next_audio()?;
+            }
+            for au in enc.flush() {
+                self.write_audio(track, &au)?;
+            }
+        }
+        self.mux
+            .finish_faststart()
+            .map_err(|e| format!("Mp4Writer finish failed: {e}"))?;
+        Ok(())
+    }
+
+    fn write_audio(&mut self, track: usize, data: &[u8]) -> Result<(), String> {
+        self.mux
+            .write_sample(track, WriteSample { data, duration: 1024, composition_offset: 0, is_sync: true })
+            .map_err(|e| format!("write audio sample failed: {e}"))
+    }
+}
+
 /// Muxes H.264 AVCC video packets + mixed stereo f32 audio (AAC-LC 48 kHz) into a faststart MP4 file.
 #[allow(clippy::too_many_arguments)]
 pub fn write_clip_mp4(
@@ -83,96 +182,10 @@ pub fn write_clip_mp4(
     if video_packets.is_empty() {
         return Err("cannot mux an MP4 with zero video frames".into());
     }
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(out_path)
-        .map_err(|e| format!("failed to open {}: {e}", out_path.display()))?;
-
-    let mut mux = Mp4Writer::new(file, WriterOptions::new(Brand::Mp4))
-        .map_err(|e| format!("Mp4Writer init failed: {e}"))?;
-
-    let avcc = AvcConfig::new(vec![sps], vec![pps], 4);
-    let v_entry = SampleEntry::avc(avcc, width, height);
-    let v_track = mux
-        .add_track(TrackConfig::new(v_entry, timescale))
-        .map_err(|e| format!("add video track failed: {e}"))?;
-
-    let a_track_and_enc = if let Some(stereo) = mixed_stereo_48k {
-        if stereo.len() >= 2 {
-            let enc = AacEncoder::new(AacEncoderConfig::cbr(48_000, 2, 192_000))
-                .map_err(|e| format!("AAC encoder init failed: {e}"))?;
-            let a_entry = SampleEntry::aac(enc.audio_specific_config(), 2, 48_000);
-            let mut a_cfg = TrackConfig::new(a_entry, 48_000);
-            a_cfg.media_start = Some(i64::from(enc.priming_samples()));
-            let track = mux
-                .add_track(a_cfg)
-                .map_err(|e| format!("add audio track failed: {e}"))?;
-            Some((track, enc, stereo))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let mut mux = ClipMuxer::create(out_path, width, height, timescale, sps, pps)?;
     for pkt in video_packets {
-        mux.write_sample(
-            v_track,
-            WriteSample {
-                data: &pkt.avcc_data,
-                duration: pkt.duration_ticks.max(1),
-                composition_offset: 0,
-                is_sync: pkt.keyframe,
-            },
-        )
-        .map_err(|e| format!("write video sample failed: {e}"))?;
+        mux.write_video(pkt)?;
     }
-
-    if let Some((a_track, mut enc, stereo)) = a_track_and_enc {
-        let frames = stereo.len() / 2;
-        let mut left = Vec::with_capacity(frames);
-        let mut right = Vec::with_capacity(frames);
-        for [l, r] in stereo.as_chunks::<2>().0 {
-            left.push(*l);
-            right.push(*r);
-        }
-        for chunk_start in (0..frames).step_by(1024) {
-            let end = (chunk_start + 1024).min(frames);
-            let units = enc.encode(&[&left[chunk_start..end], &right[chunk_start..end]]);
-            for au in units {
-                mux.write_sample(
-                    a_track,
-                    WriteSample {
-                        data: &au,
-                        duration: 1024,
-                        composition_offset: 0,
-                        is_sync: true,
-                    },
-                )
-                .map_err(|e| format!("write audio sample failed: {e}"))?;
-            }
-        }
-        for au in enc.flush() {
-            mux.write_sample(
-                a_track,
-                WriteSample {
-                    data: &au,
-                    duration: 1024,
-                    composition_offset: 0,
-                    is_sync: true,
-                },
-            )
-            .map_err(|e| format!("flush audio sample failed: {e}"))?;
-        }
-    }
-
-    mux.finish_faststart()
-        .map_err(|e| format!("Mp4Writer finish failed: {e}"))?;
-    Ok(())
+    let mut blocks = mixed_stereo_48k.unwrap_or_default().chunks(96_000);
+    mux.finish(|| Ok(blocks.next().map(<[f32]>::to_vec).unwrap_or_default()))
 }

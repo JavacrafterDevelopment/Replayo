@@ -243,6 +243,18 @@ pub fn before_input(ctx: &Context, app: &mut FilmcraftApp) {
     });
 }
 
+/// [`before_input`] for a host window (Replayo) that has not created its embedded editor yet: the
+/// runtime gets the default look and no commands.
+pub fn before_input_without_editor(ctx: &Context) {
+    let highlight = filmcraft_engine::settings::AppearancePrefs::default().highlight_color;
+    let root = appearance::root_env(&Default::default(), &system_appearance(ctx), &highlight).scale(Scale::new(ctx.zoom_factor()));
+    let mut input = FrameInput::new(root);
+    if let Some(host) = Host::try_of_ctx(ctx) {
+        input = input.host(host);
+    }
+    embed::before_input(ctx, |_| input);
+}
+
 /// How many events of one frame's raw input came after its first pointer press: the runtime gives a pass at most one
 /// press, as its last pointer event, and holds those events for the front of the next frame's input.
 #[derive(Clone, Copy, Default)]

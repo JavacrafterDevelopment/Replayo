@@ -281,6 +281,13 @@ pub fn pref_lang(value: &str, hooks: &crate::HostHooks) -> Lang {
     if value == "system" { system_lang(hooks) } else { lang_for_pref(value, &[]) }
 }
 
+/// Installs the interface fonts of the system's language, for a host window (Replayo) that draws text
+/// and symbols before it creates its embedded editor. [`apply_language`] installs the editor's own.
+pub fn install_system_fonts(ctx: &egui::Context) {
+    let lang = system_lang(&crate::HostHooks::default());
+    crate::appearance::FontSource::default().fonts(&I18nScripts, code(lang)).install(ctx);
+}
+
 /// Shows the interface in the language the saved preference `code` names ([`pref_lang`]): it
 /// installs the interface fonts for that language and, when they cannot draw it, keeps English and
 /// says so in the status line. The one place the language changes: at launch and at each change

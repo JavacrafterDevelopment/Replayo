@@ -1,13 +1,15 @@
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use replayo_core::filmstrip::{DEFAULT_FRAME_COUNT, write_filmstrip_from_rgba_samples};
 use replayo_core::library::{AudioStemInfo, AudioStemKind, ClipEntry, ClipKind, new_bundle_dir};
-use replayo_core::mp4_mux::{EncodedVideoPacket, write_clip_mp4};
+use replayo_core::mp4_mux::{CAPTURE_TIMESCALE, ClipMuxer, EncodedVideoPacket, write_clip_mp4};
 use replayo_core::wav::{
-    SAMPLE_RATE, StreamingWavWriter, has_audible_signal, mix_stems_stereo, write_stereo_f32_as_i16_wav,
+    SAMPLE_RATE, StreamingWavWriter, f32_to_i16, has_audible_signal, mix_stems_stereo, write_stereo_f32_as_i16_wav,
 };
 use replayo_core::AudioTrackSettings;
 
@@ -28,6 +30,29 @@ pub struct BufferedThumbSample {
     pub rgba: Arc<[u8]>,
 }
 
+/// Places frames on the clip's frame grid by when they were captured. A computer too busy to capture
+/// every frame then shows the previous one for longer, so video stays in step with the audio.
+#[derive(Default)]
+struct FrameGrid {
+    first_ms: Option<u64>,
+    slot: u64,
+}
+
+impl FrameGrid {
+    /// Grid positions from the previous frame to the one captured at `ts_ms`: 1 when none were missed.
+    fn advance(&mut self, ts_ms: u64, fps: u32) -> u32 {
+        let Some(first) = self.first_ms else {
+            self.first_ms = Some(ts_ms);
+            return 0;
+        };
+        let captured_at = (ts_ms.saturating_sub(first) * u64::from(fps) + 500) / 1000;
+        let slot = captured_at.max(self.slot + 1);
+        let step = slot - self.slot;
+        self.slot = slot;
+        u32::try_from(step).unwrap_or(u32::MAX)
+    }
+}
+
 /// Rolling replay buffer holding the last `window_secs` (default 30s) of encoded H.264 video
 /// plus 4 completely isolated 48kHz stereo PCM audio stems (Game, Discord, Other, Microphone).
 pub struct ReplayRingBuffer {
@@ -39,14 +64,14 @@ pub struct ReplayRingBuffer {
     pub pps: Vec<u8>,
     video: VecDeque<BufferedVideoPacket>,
     thumbs: VecDeque<BufferedThumbSample>,
-    /// Interleaved 48kHz stereo f32 samples per stem: [Game, Discord, Other, Mic].
-    audio: [VecDeque<f32>; 4],
+    /// Interleaved 48kHz stereo samples per stem: [Game, Discord, Other, Mic]. Held at the 16-bit
+    /// precision the WAV stems are written with, which halves the audio share of the buffer.
+    audio: [VecDeque<i16>; 4],
 }
 
 impl ReplayRingBuffer {
     pub fn new(window_secs: u32, width: u32, height: u32, fps: u32) -> Self {
         let window_ms = u64::from(window_secs.max(5)) * 1000;
-        let max_audio_floats = Self::max_audio_floats(window_ms);
         Self {
             window_ms,
             width,
@@ -54,18 +79,13 @@ impl ReplayRingBuffer {
             fps: fps.max(1),
             sps: Vec::new(),
             pps: Vec::new(),
-            video: VecDeque::with_capacity(fps as usize * window_secs as usize + 64),
-            thumbs: VecDeque::with_capacity(64),
-            audio: [
-                VecDeque::with_capacity(max_audio_floats),
-                VecDeque::with_capacity(max_audio_floats),
-                VecDeque::with_capacity(max_audio_floats),
-                VecDeque::with_capacity(max_audio_floats),
-            ],
+            video: VecDeque::new(),
+            thumbs: VecDeque::new(),
+            audio: Default::default(),
         }
     }
 
-    fn max_audio_floats(window_ms: u64) -> usize {
+    fn max_audio_samples(window_ms: u64) -> usize {
         // Keep +2 seconds of headroom so audio never comes up shorter than the keyframe-aligned video.
         let secs = (window_ms / 1000) as usize + 2;
         secs * SAMPLE_RATE as usize * 2
@@ -74,6 +94,21 @@ impl ReplayRingBuffer {
     pub fn set_window_secs(&mut self, window_secs: u32) {
         self.window_ms = u64::from(window_secs.max(5)) * 1000;
         self.trim_old();
+        let cap = Self::max_audio_samples(self.window_ms);
+        for ring in &mut self.audio {
+            let excess = ring.len().saturating_sub(cap);
+            ring.drain(..excess);
+            ring.shrink_to(cap);
+        }
+    }
+
+    /// Bytes of encoded video, thumbnails and audio currently held.
+    #[cfg(test)]
+    fn buffered_bytes(&self) -> usize {
+        let video: usize = self.video.iter().map(|v| v.packet.avcc_data.len()).sum();
+        let thumbs: usize = self.thumbs.iter().map(|t| t.rgba.len()).sum();
+        let audio: usize = self.audio.iter().map(|a| a.capacity() * size_of::<i16>()).sum();
+        video + thumbs + audio
     }
 
     pub fn reconfigure_video(&mut self, width: u32, height: u32, fps: u32) {
@@ -127,15 +162,18 @@ impl ReplayRingBuffer {
         if stem_idx >= 4 || interleaved_lr_48k.is_empty() {
             return;
         }
+        let cap = Self::max_audio_samples(self.window_ms);
+        // Whole L/R pairs only, so stereo alignment is never inverted.
+        let whole = &interleaved_lr_48k[..interleaved_lr_48k.len() & !1];
+        let incoming = &whole[whole.len().saturating_sub(cap)..];
         let ring = &mut self.audio[stem_idx];
-        ring.extend(interleaved_lr_48k.iter().copied());
-        let cap = Self::max_audio_floats(self.window_ms);
-        if ring.len() > cap {
-            let excess = ring.len() - cap;
-            // Always drop pairs so stereo L/R alignment is never inverted.
-            let drop_count = excess - (excess % 2);
-            ring.drain(..drop_count);
+        // Make room first: growing past `cap` would double the allocation.
+        let excess = (ring.len() + incoming.len()).saturating_sub(cap);
+        ring.drain(..excess);
+        if ring.capacity() < cap {
+            ring.reserve_exact(cap - ring.len());
         }
+        ring.extend(incoming.iter().map(|&s| f32_to_i16(s)));
     }
 
     fn trim_old(&mut self) {
@@ -143,19 +181,17 @@ impl ReplayRingBuffer {
             return;
         };
         let keep_after = latest_ts.saturating_sub(self.window_ms + 2500);
-        // Never discard the last keyframe before `keep_after` so snapshots start cleanly.
-        while self.video.len() > 1 {
-            let second_is_key_before_cutoff = self
-                .video
-                .get(1)
-                .is_some_and(|p| p.packet.keyframe && p.timestamp_ms <= keep_after);
-            let first_too_old = self.video.front().is_some_and(|p| p.timestamp_ms < keep_after);
-            if second_is_key_before_cutoff || (first_too_old && self.video.get(1).is_some_and(|p| p.packet.keyframe)) {
-                self.video.pop_front();
-            } else {
-                break;
-            }
-        }
+        // Drop every GOP that ended before the cutoff, keeping the last keyframe at or before it so
+        // snapshots still start cleanly. Packets are in time order, so stop looking at the cutoff.
+        let start = self
+            .video
+            .iter()
+            .enumerate()
+            .take_while(|(_, v)| v.timestamp_ms <= keep_after)
+            .filter(|(_, v)| v.packet.keyframe)
+            .last()
+            .map_or(0, |(idx, _)| idx);
+        self.video.drain(..start);
     }
 
     pub fn buffered_duration_ms(&self) -> u64 {
@@ -183,7 +219,15 @@ impl ReplayRingBuffer {
             .ok_or_else(|| "Replay buffer is waiting for a keyframe.".to_string())?;
 
         let start_ts = self.video[start_idx].timestamp_ms;
-        let packets: Vec<EncodedVideoPacket> = self.video.iter().skip(start_idx).map(|v| v.packet.clone()).collect();
+        let mut grid = FrameGrid::default();
+        let mut packets: Vec<EncodedVideoPacket> = Vec::with_capacity(self.video.len() - start_idx);
+        for v in self.video.iter().skip(start_idx) {
+            let step = grid.advance(v.timestamp_ms, self.fps);
+            if let Some(previous) = packets.last_mut() {
+                previous.duration_ticks = previous.duration_ticks.saturating_mul(step);
+            }
+            packets.push(v.packet.clone());
+        }
         let duration_ms = end_ts.saturating_sub(start_ts).max(1000 / u64::from(self.fps.max(1)));
 
         let target_audio_frames = ((duration_ms as f64 / 1000.0) * f64::from(SAMPLE_RATE)).round() as usize;
@@ -195,7 +239,7 @@ impl ReplayRingBuffer {
             let mut out = vec![0.0f32; target_floats];
             let pad = target_floats - take;
             for (dst_idx, &sample) in ring.iter().skip(skip).enumerate() {
-                out[pad + dst_idx] = sample;
+                out[pad + dst_idx] = f32::from(sample) / 32767.0;
             }
             stems[i] = out;
         }
@@ -281,7 +325,7 @@ impl ReplaySnapshot {
             &clip_mp4,
             self.width as u16,
             self.height as u16,
-            self.fps,
+            CAPTURE_TIMESCALE,
             self.sps.clone(),
             self.pps.clone(),
             &self.video_packets,
@@ -329,8 +373,13 @@ pub struct PlainRecordingSession {
     pub last_ms: u64,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
-    pub video_packets: Vec<EncodedVideoPacket>,
     pub thumbs: Vec<BufferedThumbSample>,
+    /// Opened with the first video packet; packets are written to disk instead of piling up in RAM.
+    muxer: Option<ClipMuxer>,
+    /// The newest packet, written once the next one shows how long it stays on screen.
+    pending: Option<EncodedVideoPacket>,
+    grid: FrameGrid,
+    write_error: Option<String>,
     wav_writers: [Option<StreamingWavWriter>; 4],
     stem_audible: [bool; 4],
     audio_frames_written: usize,
@@ -377,8 +426,11 @@ impl PlainRecordingSession {
             last_ms: start_ms,
             sps: Vec::new(),
             pps: Vec::new(),
-            video_packets: Vec::new(),
             thumbs: Vec::new(),
+            muxer: None,
+            pending: None,
+            grid: FrameGrid::default(),
+            write_error: None,
             wav_writers: writers,
             stem_audible: [false; 4],
             audio_frames_written: 0,
@@ -394,7 +446,36 @@ impl PlainRecordingSession {
             self.pps = pps.to_vec();
         }
         self.last_ms = ts_ms.max(self.last_ms);
-        self.video_packets.push(packet);
+        if self.sps.is_empty() || self.pps.is_empty() {
+            return;
+        }
+        let step = self.grid.advance(ts_ms, self.fps);
+        if let Some(mut previous) = self.pending.replace(packet) {
+            previous.duration_ticks = previous.duration_ticks.saturating_mul(step);
+            self.store_video(&previous);
+        }
+    }
+
+    fn store_video(&mut self, packet: &EncodedVideoPacket) {
+        if self.write_error.is_some() {
+            return;
+        }
+        let muxer = match self.muxer.as_mut() {
+            Some(m) => Ok(m),
+            None => ClipMuxer::create(
+                &self.folder.join("clip.mp4"),
+                self.width as u16,
+                self.height as u16,
+                CAPTURE_TIMESCALE,
+                self.sps.clone(),
+                self.pps.clone(),
+            )
+            .map(|m| self.muxer.insert(m)),
+        };
+        if let Err(err) = muxer.and_then(|m| m.write_video(packet)) {
+            log::error!("Recording video could not be written: {err}");
+            self.write_error = Some(err);
+        }
     }
 
     pub fn push_thumb(&mut self, ts_ms: u64, width: u32, height: u32, rgba: Arc<[u8]>) {
@@ -466,18 +547,15 @@ impl PlainRecordingSession {
 
         let duration_ms = self.elapsed_ms().max(1000 / u64::from(self.fps));
 
-        // Build mixed preview audio from Game + Discord + Other + Mic WAVs if small enough, or from Game WAV.
-        let mixed = build_mixed_preview_from_wavs(&stem_infos, &self.audio_settings);
-        write_clip_mp4(
-            &clip_mp4,
-            self.width as u16,
-            self.height as u16,
-            self.fps,
-            self.sps,
-            self.pps,
-            &self.video_packets,
-            mixed.as_deref(),
-        )?;
+        if let Some(last) = self.pending.take() {
+            self.store_video(&last);
+        }
+        let muxer = self
+            .muxer
+            .take()
+            .ok_or_else(|| self.write_error.clone().unwrap_or_else(|| "No video was recorded.".to_owned()))?;
+        let mut preview = StemMixer::open(&stem_infos, &self.audio_settings);
+        muxer.finish(|| preview.next_block())?;
 
         if !self.thumbs.is_empty() {
             let sampled: Vec<(u32, u32, Arc<[u8]>)> = if self.thumbs.len() <= DEFAULT_FRAME_COUNT {
@@ -514,44 +592,66 @@ impl PlainRecordingSession {
             stems: stem_infos,
         };
         entry.save_metadata()?;
-        Ok(entry)
-    }
-}
-
-fn build_mixed_preview_from_wavs(stems: &[AudioStemInfo], settings: &AudioTrackSettings) -> Option<Vec<f32>> {
-    let mut loaded: Vec<(Vec<f32>, f32)> = Vec::new();
-    let mut max_frames = 0usize;
-    for stem in stems {
-        if let Ok(samples) = read_i16_wav_as_stereo_f32(&stem.path) {
-            let gain = match stem.kind {
-                AudioStemKind::Game => settings.game_gain_db,
-                AudioStemKind::Discord => settings.discord_gain_db,
-                AudioStemKind::Other => settings.other_gain_db,
-                AudioStemKind::Microphone => settings.mic_gain_db,
-            };
-            max_frames = max_frames.max(samples.len() / 2);
-            loaded.push((samples, gain));
+        match self.write_error {
+            Some(err) => Err(format!(
+                "Recording stopped early ({err}). The part before that was saved in {}.",
+                entry.folder.display()
+            )),
+            None => Ok(entry),
         }
     }
-    if max_frames == 0 {
-        return None;
-    }
-    let refs: Vec<(&[f32], f32)> = loaded.iter().map(|(v, g)| (v.as_slice(), *g)).collect();
-    Some(mix_stems_stereo(&refs, max_frames))
 }
 
-fn read_i16_wav_as_stereo_f32(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("invalid WAV".into());
+/// Mixes the finished WAV stems a second at a time, so the preview track of a long recording never
+/// needs whole stems in memory.
+struct StemMixer {
+    stems: Vec<(BufReader<File>, f32)>,
+}
+
+impl StemMixer {
+    const BLOCK_FRAMES: usize = SAMPLE_RATE as usize;
+
+    fn open(stems: &[AudioStemInfo], settings: &AudioTrackSettings) -> Self {
+        let stems = stems
+            .iter()
+            .filter_map(|stem| {
+                let gain = match stem.kind {
+                    AudioStemKind::Game => settings.game_gain_db,
+                    AudioStemKind::Discord => settings.discord_gain_db,
+                    AudioStemKind::Other => settings.other_gain_db,
+                    AudioStemKind::Microphone => settings.mic_gain_db,
+                };
+                let mut reader = BufReader::new(File::open(&stem.path).ok()?);
+                let mut header = [0u8; 44];
+                reader.read_exact(&mut header).ok()?;
+                (header.starts_with(b"RIFF") && &header[8..12] == b"WAVE").then_some((reader, gain))
+            })
+            .collect();
+        Self { stems }
     }
-    let pcm = &bytes[44..];
-    let mut out = Vec::with_capacity(pcm.len() / 2);
-    for &[b0, b1] in pcm.as_chunks::<2>().0 {
-        let s = i16::from_le_bytes([b0, b1]);
-        out.push(f32::from(s) / 32768.0);
+
+    /// The next mixed block; empty once every stem has ended.
+    fn next_block(&mut self) -> Result<Vec<f32>, String> {
+        let mut blocks: Vec<(Vec<f32>, f32)> = Vec::with_capacity(self.stems.len());
+        for (reader, gain) in &mut self.stems {
+            let mut bytes = Vec::with_capacity(Self::BLOCK_FRAMES * 4);
+            reader
+                .by_ref()
+                .take(Self::BLOCK_FRAMES as u64 * 4)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("failed reading audio stem: {e}"))?;
+            let samples = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+                .collect();
+            blocks.push((samples, *gain));
+        }
+        let frames = blocks.iter().map(|(s, _)| s.len() / 2).max().unwrap_or(0);
+        let refs: Vec<(&[f32], f32)> = blocks.iter().map(|(s, g)| (s.as_slice(), *g)).collect();
+        Ok(mix_stems_stereo(&refs, frames))
     }
-    Ok(out)
 }
 
 fn sample_thumbs(
@@ -582,6 +682,135 @@ fn sample_thumbs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video_capture::{CraftH264Encoder, VideoEncoder, blank_yuv};
+
+    fn packet(frame: u64, fps: u64, bytes: usize) -> EncodedVideoPacket {
+        EncodedVideoPacket {
+            avcc_data: vec![0; bytes],
+            keyframe: frame.is_multiple_of(fps),
+            duration_ticks: CAPTURE_TIMESCALE / fps as u32,
+            pts_ticks: 0,
+        }
+    }
+
+    #[test]
+    fn replay_buffer_memory_stays_bounded() {
+        let (fps, packet_bytes) = (60u64, 1_000usize);
+        let mut ring = ReplayRingBuffer::new(30, 1920, 1080, fps as u32);
+        let audio = vec![0.1f32; SAMPLE_RATE as usize * 2 / fps as usize];
+        let mut bytes_after = Vec::new();
+        for frame in 0..fps * 600 {
+            ring.push_video(frame * 1000 / fps, packet(frame, fps, packet_bytes));
+            for stem in 0..4 {
+                ring.push_audio(stem, &audio);
+            }
+            if frame == fps * 60 || frame == fps * 600 - 1 {
+                bytes_after.push(ring.buffered_bytes());
+            }
+        }
+        // 30 s window + 2.5 s margin + the keyframe group the cutoff falls in.
+        assert!(ring.video.len() <= 34 * fps as usize, "{} packets kept", ring.video.len());
+        assert!(ring.video[0].packet.keyframe);
+        let audio_cap = ReplayRingBuffer::max_audio_samples(30_000);
+        assert!(ring.audio.iter().all(|a| a.capacity() == audio_cap));
+        let growth = bytes_after[1].abs_diff(bytes_after[0]);
+        assert!(growth <= fps as usize * packet_bytes, "grew by {growth} bytes in nine minutes");
+    }
+
+    #[test]
+    fn shortening_the_window_releases_audio() {
+        let mut ring = ReplayRingBuffer::new(60, 1280, 720, 60);
+        ring.push_audio(0, &vec![0.5f32; SAMPLE_RATE as usize * 2 * 62]);
+        ring.set_window_secs(15);
+        assert!(ring.audio[0].capacity() < SAMPLE_RATE as usize * 2 * 20);
+    }
+
+    #[test]
+    fn recording_streams_to_a_playable_mp4_of_the_right_length() {
+        let root = std::env::temp_dir().join(format!("replayo_rec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (w, h, fps, secs) = (64u32, 64u32, 30u32, 3u32);
+        let mut rec = PlainRecordingSession::start(
+            &root, "Test Game", "test.exe", w, h, fps, 0, AudioTrackSettings::default(),
+        )
+        .unwrap();
+        let mut enc = CraftH264Encoder::new(w, h, fps, 1_000).unwrap();
+        let ticks = CAPTURE_TIMESCALE / fps;
+        let audio = vec![0.2f32; SAMPLE_RATE as usize * 2 / fps as usize];
+        for i in 0..fps * secs {
+            let mut packets = enc.encode_yuv(&blank_yuv(w, h), i64::from(i * ticks), ticks).unwrap();
+            if i + 1 == fps * secs {
+                packets.extend(enc.flush(ticks));
+            }
+            let (sps, pps) = enc.sps_pps();
+            for p in packets {
+                rec.push_video(u64::from(i) * 1000 / u64::from(fps), &sps, &pps, p);
+            }
+            rec.push_audio(0, &audio);
+        }
+        let entry = rec.finish().unwrap();
+        let movie = std::fs::read(&entry.video_path).unwrap();
+        let (timescale, duration) = mvhd_timing(&movie);
+        let length = duration as f64 / f64::from(timescale);
+        assert!((length - f64::from(secs)).abs() < 0.2, "movie lasts {length} s");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_clip_plays_for_as_long_as_it_was_captured() {
+        let root = std::env::temp_dir().join(format!("replayo_clip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (w, h, fps, secs) = (64u32, 64u32, 30u32, 3u32);
+        let mut ring = ReplayRingBuffer::new(30, w, h, fps);
+        let mut enc = CraftH264Encoder::new(w, h, fps, 1_000).unwrap();
+        let ticks = CAPTURE_TIMESCALE / fps;
+        for i in 0..fps * secs {
+            let mut packets = enc.encode_yuv(&blank_yuv(w, h), i64::from(i * ticks), ticks).unwrap();
+            if i + 1 == fps * secs {
+                packets.extend(enc.flush(ticks));
+            }
+            let (sps, pps) = enc.sps_pps();
+            ring.set_sps_pps(sps, pps);
+            for p in packets {
+                ring.push_video(u64::from(i) * 1000 / u64::from(fps), p);
+            }
+        }
+        let entry = ring
+            .snapshot()
+            .unwrap()
+            .write_bundle(&root, "Test Game", "test.exe", &AudioTrackSettings::default())
+            .unwrap();
+        let (timescale, duration) = mvhd_timing(&std::fs::read(&entry.video_path).unwrap());
+        let length = duration as f64 / f64::from(timescale);
+        assert!((length - f64::from(secs)).abs() < 0.2, "clip lasts {length} s");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missed_frames_do_not_shorten_the_video() {
+        let mut ring = ReplayRingBuffer::new(30, 64, 64, 60);
+        ring.set_sps_pps(vec![1], vec![1]);
+        // 10 s at 60 fps, then 10 s in which only every other frame was captured.
+        let times = (0..600u64).map(|i| i * 1000 / 60).chain((0..300).map(|i| 10_000 + i * 1000 / 30));
+        for (i, ts) in times.enumerate() {
+            ring.push_video(ts, packet(i as u64, 60, 10));
+        }
+        let packets = ring.snapshot().unwrap().video_packets;
+        let nominal = CAPTURE_TIMESCALE / 60;
+        assert!(packets[..590].iter().all(|p| p.duration_ticks == nominal));
+        assert!(packets[610..899].iter().all(|p| p.duration_ticks == nominal * 2));
+        let total: u64 = packets.iter().map(|p| u64::from(p.duration_ticks)).sum();
+        let secs = total as f64 / f64::from(CAPTURE_TIMESCALE);
+        assert!((secs - 20.0).abs() < 0.05, "video lasts {secs} s");
+    }
+
+    /// Timescale and duration of a version 0 `mvhd` box.
+    fn mvhd_timing(movie: &[u8]) -> (u32, u32) {
+        let at = movie.windows(4).position(|w| w == b"mvhd").expect("mvhd");
+        assert_eq!(movie[at + 4], 0, "version 0");
+        let word = |o: usize| u32::from_be_bytes(movie[at + o..at + o + 4].try_into().unwrap());
+        (word(16), word(20))
+    }
 
     #[test]
     fn replay_buffer_respects_30s_window_and_keyframe_alignment() {
