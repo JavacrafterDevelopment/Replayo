@@ -260,9 +260,13 @@ impl ReplaySnapshot {
             if !enabled {
                 continue;
             }
+            let active = has_audible_signal(&self.stems[idx]);
+            // Never attach an empty Discord stem when Discord was not open / had no audio.
+            if kind == AudioStemKind::Discord && !active {
+                continue;
+            }
             let wav_path = folder.join(kind.file_name());
             write_stereo_f32_as_i16_wav(&wav_path, SAMPLE_RATE, &self.stems[idx])?;
-            let active = has_audible_signal(&self.stems[idx]);
             mix_inputs.push((&self.stems[idx], gain_db));
             stem_infos.push(AudioStemInfo {
                 kind,
@@ -441,11 +445,16 @@ impl PlainRecordingSession {
             if let Some(writer) = self.wav_writers[i].take() {
                 writer.finish()?;
             }
+            let path = self.folder.join(kind.file_name());
             if enabled {
+                if kind == AudioStemKind::Discord && !self.stem_audible[i] {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
                 stem_infos.push(AudioStemInfo {
                     kind,
                     track_name: kind.display_name().into(),
-                    path: self.folder.join(kind.file_name()),
+                    path,
                     has_audio: self.stem_audible[i],
                 });
             }

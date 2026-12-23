@@ -3986,14 +3986,14 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-audio-dsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filmcraft-testkit",
 ]
 
 [[package]]
 name = "filmcraft-automation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "craft",
@@ -4011,14 +4011,14 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-bitstream"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-media",
 ]
 
 [[package]]
 name = "filmcraft-captions"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-captions",
  "filmcraft-color",
@@ -4029,14 +4029,14 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-cfb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-cfb",
 ]
 
 [[package]]
 name = "filmcraft-codecs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-audio",
  "craft-jpeg",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-color"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-color",
  "craft-color-transform",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-dng"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-raw",
  "craft-tiff",
@@ -4088,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-edit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filmcraft-geom",
  "filmcraft-media",
@@ -4101,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "craft",
@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-export"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-audio",
  "craft-dpx",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-format"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "craft-docpath",
@@ -4199,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-frame"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filmcraft-color",
  "filmcraft-time",
@@ -4209,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-geom"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "serde",
@@ -4217,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-gpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "craft-color-transform",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-interchange"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-aaf",
  "craft-audio",
@@ -4260,7 +4260,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-isobmff"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-media",
  "filmcraft-testkit",
@@ -4270,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-matroska"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-media",
  "filmcraft-testkit",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-audio",
  "craft-cms",
@@ -4311,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ash",
  "craft-video",
@@ -4346,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-project"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filmcraft-color",
  "filmcraft-geom",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filmcraft-audio-dsp",
  "filmcraft-captions",
@@ -4382,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-scopes"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filmcraft-color",
  "serde",
@@ -4391,7 +4391,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "png 0.18.1",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-text"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft",
  "craft-fonts-build",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-time"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-time",
  "craft-timeline",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-tts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-tts-text"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4451,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-ui-egui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpu-time",
  "craft",
@@ -8156,7 +8156,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "replayo-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "cpal",
@@ -8183,7 +8183,7 @@ dependencies = [
 
 [[package]]
 name = "replayo-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "cpal",
@@ -8197,7 +8197,7 @@ dependencies = [
 
 [[package]]
 name = "replayo-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "craft-audio",
@@ -8219,7 +8219,7 @@ dependencies = [
 
 [[package]]
 name = "replayo-uninstaller"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "serde_json",
@@ -8230,7 +8230,7 @@ dependencies = [
 
 [[package]]
 name = "replayo-updater"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "log",

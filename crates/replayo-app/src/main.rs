@@ -27,7 +27,9 @@ use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_ui_egui::FilmcraftApp;
 use replayo_capture::{CaptureController, CaptureEvent, CaptureMode, CaptureStatus};
 use replayo_core::library::{ClipEntry, ClipLibrary};
-use replayo_core::settings::{ReplayoSettings, app_data_dir, uninstaller_exe_path};
+use replayo_core::settings::{
+    ReplayoSettings, ThemePreference, app_data_dir, uninstaller_exe_path,
+};
 use replayo_updater::{
     AvailableUpdate, UpdateOutcome, UpdateState, check_for_updates, cleanup_after_update,
     install_update_and_relaunch,
@@ -39,9 +41,7 @@ use crate::dashboard::{DashboardAction, DashboardState, show_dashboard};
 use crate::editor_view::{EditorAction, EditorHostState, load_clip_into_filmcraft, show_editor_view};
 use crate::settings_view::{SettingsAction, SettingsViewState, show_settings_view};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_CRIMSON, ACCENT_CYAN, ACCENT_GREEN, ACCENT_VIOLET, BG_CARD,
-    BG_ELEVATED, BG_SIDEBAR, BG_VOID, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    apply_replayo_visuals, format_duration, pill_badge,
+    apply_theme_preference, format_duration, install_replayo_themes, palette, pill_badge,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -237,12 +237,20 @@ fn frame_decision() -> craft::window::policy::Decision {
     )
 }
 
+fn theme_mode_str(pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::System => "system",
+        ThemePreference::Light => "light",
+        ThemePreference::Dark => "dark",
+    }
+}
+
 fn create_replayo_app(
     cc: &eframe::CreationContext<'_>,
     settings: ReplayoSettings,
     just_updated: bool,
 ) -> ReplayoApp {
-    apply_replayo_visuals(&cc.egui_ctx);
+    install_replayo_themes(&cc.egui_ctx, settings.theme);
 
     let wake = cc.egui_ctx.clone();
     let (files_service, panels) =
@@ -280,6 +288,7 @@ fn create_replayo_app(
 
     let mut filmcraft = FilmcraftApp::new_embedded(session, &cc.egui_ctx).with_file_panels(panels);
     filmcraft.disable_updates();
+    filmcraft.set_embedded_theme_mode(theme_mode_str(settings.theme));
     if let Some(rs) = cc.wgpu_render_state.clone() {
         filmcraft.set_wgpu(rs);
     }
@@ -438,6 +447,9 @@ impl eframe::App for ReplayoApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        apply_theme_preference(ctx, self.settings.theme);
+        self.filmcraft
+            .set_embedded_theme_mode(theme_mode_str(self.settings.theme));
         self.filmcraft.embedded_logic(ctx);
         self.process_capture_events();
         self.process_update_state(ctx);
@@ -452,6 +464,7 @@ impl eframe::App for ReplayoApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         filmcraft_ui_egui::framework::before_ui(ui.ctx(), frame);
+        let pal = palette(ui.ctx());
         if self.show_splash {
             let update_state = self.update_shared.snapshot();
             self.render_update_splash(ui, &update_state);
@@ -466,8 +479,8 @@ impl eframe::App for ReplayoApp {
             .exact_size(224.0)
             .frame(
                 Frame::new()
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .fill(pal.bg_sidebar)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
                     .inner_margin(Margin::same(12)),
             )
             .show(ui, |ui| {
@@ -475,7 +488,7 @@ impl eframe::App for ReplayoApp {
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_VOID).inner_margin(Margin::same(14)))
+            .frame(Frame::new().fill(pal.bg_void).inner_margin(Margin::same(14)))
             .show(ui, |ui| {
                 self.render_toast(ui);
                 match self.tab {
@@ -508,6 +521,7 @@ impl eframe::App for ReplayoApp {
                             ui,
                             &mut self.settings_state,
                             &mut self.settings,
+                            &status,
                             &self.studio_state.input_devices,
                             &update_state,
                             APP_VERSION,
@@ -536,9 +550,10 @@ impl ReplayoApp {
                     if self.settings.capture.open_editor_after_clip {
                         self.open_clip_in_editor(entry);
                     } else {
+                        let stem_count = entry.stems.len();
                         self.toast = Some(ToastNotice {
                             message: format!(
-                                "Saved {} clip ({secs:.0}s) with V1 + 4 audio stems",
+                                "Saved {} clip ({secs:.0}s) with V1 + {stem_count} audio track(s)",
                                 entry.game_name
                             ),
                             clip_to_open: Some(entry),
@@ -623,15 +638,16 @@ impl ReplayoApp {
     }
 
     fn render_update_splash(&mut self, ui: &mut egui::Ui, state: &UpdateState) {
+        let pal = palette(ui.ctx());
         let channel = update_channel(&self.settings);
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_VOID))
+            .frame(Frame::new().fill(pal.bg_void))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.25);
                     Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .fill(pal.bg_card)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(Margin::same(28))
                         .show(ui, |ui| {
@@ -641,11 +657,16 @@ impl ReplayoApp {
                                     ui.image((tex.id(), Vec2::splat(76.0)));
                                     ui.add_space(10.0);
                                 }
-                                ui.label(RichText::new("REPLAYO").size(24.0).strong().color(TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new("REPLAYO")
+                                        .size(24.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
                                 ui.label(
                                     RichText::new(format!("v{APP_VERSION}  •  {channel}"))
                                         .size(12.0)
-                                        .color(TEXT_MUTED),
+                                        .color(pal.text_muted),
                                 );
                                 ui.add_space(16.0);
 
@@ -653,20 +674,27 @@ impl ReplayoApp {
                                     UpdateState::Checking => {
                                         ui.spinner();
                                         ui.add_space(8.0);
-                                        ui.label(RichText::new("Checking for instant updates...").color(TEXT_SECONDARY));
+                                        ui.label(
+                                            RichText::new("Checking for instant updates...")
+                                                .color(pal.text_secondary),
+                                        );
                                     }
                                     UpdateState::Available(upd) => {
                                         ui.label(
                                             RichText::new(format!("Update v{} ready!", upd.version))
                                                 .strong()
-                                                .color(ACCENT_CYAN),
+                                                .color(pal.accent_cyan),
                                         );
                                         ui.add_space(8.0);
                                         if ui
                                             .add(
-                                                Button::new(RichText::new("Install & Relaunch").strong().color(Color32::WHITE))
-                                                    .fill(ACCENT_GREEN)
-                                                    .corner_radius(CornerRadius::same(7)),
+                                                Button::new(
+                                                    RichText::new("Install & Relaunch")
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(pal.accent_green)
+                                                .corner_radius(CornerRadius::same(7)),
                                             )
                                             .clicked()
                                         {
@@ -678,30 +706,50 @@ impl ReplayoApp {
                                             );
                                         }
                                     }
-                                    UpdateState::Downloading { version, downloaded, total } => {
+                                    UpdateState::Downloading {
+                                        version,
+                                        downloaded,
+                                        total,
+                                    } => {
                                         let pct = total
                                             .filter(|&t| t > 0)
                                             .map(|t| (*downloaded as f32) / (t as f32))
                                             .unwrap_or(0.0);
                                         ui.add(
                                             egui::ProgressBar::new(pct)
-                                                .fill(ACCENT_VIOLET)
+                                                .fill(pal.accent_violet)
                                                 .text(format!("Updating to v{version}...")),
                                         );
                                     }
                                     UpdateState::Applying { version }
                                     | UpdateState::ReadyToRestart { version } => {
                                         ui.spinner();
-                                        ui.label(RichText::new(format!("Applying v{version}...")).color(ACCENT_GREEN));
+                                        ui.label(
+                                            RichText::new(format!("Applying v{version}..."))
+                                                .color(pal.accent_green),
+                                        );
                                     }
-                                    UpdateState::UpToDate | UpdateState::Idle | UpdateState::Failed(_) => {
-                                        ui.label(RichText::new("Starting Replayo Studio...").color(TEXT_SECONDARY));
+                                    UpdateState::UpToDate
+                                    | UpdateState::Idle
+                                    | UpdateState::Failed(_) => {
+                                        ui.label(
+                                            RichText::new("Starting Replayo Studio...")
+                                                .color(pal.text_secondary),
+                                        );
                                     }
                                 }
 
                                 ui.add_space(16.0);
                                 if ui
-                                    .add(Button::new("Continue to App").fill(BG_ELEVATED).corner_radius(CornerRadius::same(7)))
+                                    .add(
+                                        Button::new(
+                                            RichText::new("Continue to App")
+                                                .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_elevated)
+                                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
                                     .clicked()
                                 {
                                     self.show_splash = false;
@@ -718,28 +766,38 @@ impl ReplayoApp {
         status: &CaptureStatus,
         update_state: &UpdateState,
     ) {
+        let pal = palette(ui.ctx());
         ui.horizontal(|ui| {
             if let Some(tex) = &self.logo_tex {
                 ui.image((tex.id(), Vec2::splat(34.0)));
             }
             ui.vertical(|ui| {
-                ui.label(RichText::new("REPLAYO").size(16.5).strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new(format!("v{APP_VERSION}")).size(11.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new("REPLAYO")
+                        .size(16.5)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                ui.label(
+                    RichText::new(format!("v{APP_VERSION}"))
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
             });
         });
 
         ui.add_space(12.0);
         // Live Game / Buffer pill card
         Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .fill(pal.bg_card)
+            .stroke(Stroke::new(1.0, pal.border_subtle))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 let (state_lbl, col) = match status.mode {
-                    CaptureMode::PlainRecording => ("RECORDING", ACCENT_CRIMSON),
-                    CaptureMode::ReplayBuffering => ("BUFFERING", ACCENT_GREEN),
-                    CaptureMode::Idle => ("PAUSED", ACCENT_AMBER),
+                    CaptureMode::PlainRecording => ("RECORDING", pal.accent_crimson),
+                    CaptureMode::ReplayBuffering => ("BUFFERING", pal.accent_green),
+                    CaptureMode::Idle => ("PAUSED", pal.accent_amber),
                 };
                 pill_badge(ui, state_lbl, col);
                 ui.add_space(4.0);
@@ -755,16 +813,23 @@ impl ReplayoApp {
                     })
                     .or_else(|| status.detected_game.as_ref().map(|g| g.name.as_str()))
                     .unwrap_or("Desktop Target");
-                ui.label(RichText::new(game_lbl).size(12.5).strong().color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new(game_lbl)
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text_primary),
+                );
                 let sub = match status.mode {
-                    CaptureMode::PlainRecording => format!("Elapsed {}", format_duration(status.recording_secs)),
+                    CaptureMode::PlainRecording => {
+                        format!("Elapsed {}", format_duration(status.recording_secs))
+                    }
                     CaptureMode::ReplayBuffering => format!(
                         "{:.0}s / {}s ring",
                         status.buffer_secs, status.target_buffer_secs
                     ),
                     CaptureMode::Idle => "Buffer paused".to_owned(),
                 };
-                ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(sub).size(11.0).color(pal.text_muted));
             });
 
         ui.add_space(14.0);
@@ -776,31 +841,69 @@ impl ReplayoApp {
         ] {
             let active = self.tab == tab;
             let btn = Button::new(
-                RichText::new(label)
-                    .size(13.5)
-                    .strong()
-                    .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
+                RichText::new(label).size(13.5).strong().color(if active {
+                    Color32::WHITE
+                } else {
+                    pal.text_secondary
+                }),
             )
             .min_size(Vec2::new(ui.available_width(), 34.0))
-            .fill(if active { ACCENT_VIOLET } else { Color32::TRANSPARENT })
+            .fill(if active {
+                pal.accent_violet
+            } else {
+                Color32::TRANSPARENT
+            })
             .corner_radius(CornerRadius::same(8));
             if ui.add(btn).clicked() {
                 self.tab = tab;
+                if tab == AppTab::Studio {
+                    self.studio_state.visible_windows = self.capture.list_windows();
+                }
             }
             ui.add_space(4.0);
         }
 
+        self.render_sidebar_footer(ui, status, update_state);
+    }
+
+    fn render_sidebar_footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        status: &CaptureStatus,
+        update_state: &UpdateState,
+    ) {
+        let pal = palette(ui.ctx());
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let theme_btn = Button::new(
+                RichText::new(format!("Theme: {}", self.settings.theme.label()))
+                    .size(11.5)
+                    .color(pal.text_secondary),
+            )
+            .min_size(Vec2::new(ui.available_width(), 28.0))
+            .fill(pal.bg_card)
+            .stroke(Stroke::new(1.0, pal.border_subtle))
+            .corner_radius(CornerRadius::same(7));
+            if ui.add(theme_btn).clicked() {
+                self.settings.theme = self.settings.theme.next();
+                apply_theme_preference(ui.ctx(), self.settings.theme);
+                self.filmcraft
+                    .set_embedded_theme_mode(theme_mode_str(self.settings.theme));
+                let _ = self.settings.save();
+            }
+            ui.add_space(6.0);
+
             if let Some(upd) = &self.pending_update {
                 let text = match update_state {
-                    UpdateState::Downloading { version, .. } => format!("Downloading v{version}..."),
+                    UpdateState::Downloading { version, .. } => {
+                        format!("Downloading v{version}...")
+                    }
                     _ => format!("Update v{} ready ->", upd.version),
                 };
                 if ui
                     .add(
                         Button::new(RichText::new(text).size(11.5).strong().color(Color32::WHITE))
                             .min_size(Vec2::new(ui.available_width(), 28.0))
-                            .fill(ACCENT_GREEN)
+                            .fill(pal.accent_green)
                             .corner_radius(CornerRadius::same(7)),
                     )
                     .clicked()
@@ -814,10 +917,19 @@ impl ReplayoApp {
                 }
                 ui.add_space(6.0);
             } else if self.just_updated {
-                ui.label(RichText::new("Updated cleanly").size(11.0).color(ACCENT_GREEN));
+                ui.label(
+                    RichText::new("Updated cleanly")
+                        .size(11.0)
+                        .color(pal.accent_green),
+                );
             }
 
             let is_rec = matches!(status.mode, CaptureMode::PlainRecording);
+            let (rec_fill, rec_text) = if is_rec {
+                (pal.accent_crimson, Color32::WHITE)
+            } else {
+                (pal.bg_elevated, pal.text_primary)
+            };
             let rec_btn = Button::new(
                 RichText::new(if is_rec {
                     format!("Stop Rec ({})", self.settings.capture.record_hotkey)
@@ -825,10 +937,11 @@ impl ReplayoApp {
                     format!("Record ({})", self.settings.capture.record_hotkey)
                 })
                 .strong()
-                .color(Color32::WHITE),
+                .color(rec_text),
             )
             .min_size(Vec2::new(ui.available_width(), 32.0))
-            .fill(if is_rec { ACCENT_CRIMSON } else { BG_ELEVATED })
+            .fill(rec_fill)
+            .stroke(Stroke::new(1.0, pal.border_subtle))
             .corner_radius(CornerRadius::same(8));
             if ui.add(rec_btn).clicked() {
                 self.capture.toggle_recording();
@@ -844,7 +957,7 @@ impl ReplayoApp {
                 .color(Color32::WHITE),
             )
             .min_size(Vec2::new(ui.available_width(), 34.0))
-            .fill(ACCENT_VIOLET)
+            .fill(pal.accent_violet)
             .corner_radius(CornerRadius::same(8));
             if ui.add(clip_btn).clicked() {
                 self.capture.trigger_save_clip();
@@ -860,6 +973,7 @@ impl ReplayoApp {
             self.toast = None;
             return;
         }
+        let pal = palette(ui.ctx());
         let msg = t.message.clone();
         let is_err = t.is_error;
         let clip_opt = t.clip_to_open.clone();
@@ -867,17 +981,24 @@ impl ReplayoApp {
         let mut dismiss = false;
 
         Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, if is_err { ACCENT_AMBER } else { ACCENT_CYAN }))
+            .fill(pal.bg_card)
+            .stroke(Stroke::new(
+                1.0,
+                if is_err {
+                    pal.accent_amber
+                } else {
+                    pal.accent_cyan
+                },
+            ))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(msg)
-                            .strong()
-                            .color(if is_err { ACCENT_AMBER } else { TEXT_PRIMARY }),
-                    );
+                    ui.label(RichText::new(msg).strong().color(if is_err {
+                        pal.accent_amber
+                    } else {
+                        pal.text_primary
+                    }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Dismiss").clicked() {
                             dismiss = true;
@@ -885,8 +1006,12 @@ impl ReplayoApp {
                         if let Some(c) = clip_opt
                             && ui
                                 .add(
-                                    Button::new(RichText::new("Edit in FilmCraft").strong().color(Color32::WHITE))
-                                        .fill(ACCENT_VIOLET),
+                                    Button::new(
+                                        RichText::new("Edit in FilmCraft")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.accent_violet),
                                 )
                                 .clicked()
                         {
@@ -924,7 +1049,10 @@ impl ReplayoApp {
             DashboardAction::OpenInFilmcraft(clip) => self.open_clip_in_editor(*clip),
             DashboardAction::SaveClipNow => self.capture.trigger_save_clip(),
             DashboardAction::ToggleRecording => self.capture.toggle_recording(),
-            DashboardAction::OpenCaptureStudio => self.tab = AppTab::Studio,
+            DashboardAction::OpenCaptureStudio => {
+                self.studio_state.visible_windows = self.capture.list_windows();
+                self.tab = AppTab::Studio;
+            }
             DashboardAction::ToggleFavorite(id) => {
                 let _ = self.library.toggle_favorite(&id);
             }
@@ -993,6 +1121,9 @@ impl ReplayoApp {
     fn handle_settings_action(&mut self, ctx: &egui::Context, action: SettingsAction) {
         match action {
             SettingsAction::Changed => {
+                apply_theme_preference(ctx, self.settings.theme);
+                self.filmcraft
+                    .set_embedded_theme_mode(theme_mode_str(self.settings.theme));
                 let _ = self.settings.save();
                 self.capture.update_settings(self.settings.clone());
             }

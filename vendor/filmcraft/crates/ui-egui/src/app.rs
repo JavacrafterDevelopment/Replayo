@@ -639,6 +639,18 @@ impl FilmcraftApp {
         self.session.shutdown();
     }
 
+    /// Synchronizes FilmCraft's appearance mode (`"system"`, `"light"`, or `"dark"`) with Replayo.
+    pub fn set_embedded_theme_mode(&mut self, mode: &str) {
+        let choice = match mode {
+            "light" => craft::theme::ModeChoice::Light,
+            "dark" => craft::theme::ModeChoice::Dark,
+            _ => craft::theme::ModeChoice::System,
+        };
+        if self.theme.shown().mode != Some(choice) {
+            self.theme.change(craft::theme_store::SelectionChange::mode(choice));
+        }
+    }
+
     /// Resets playback and UI timeline view after Replayo opens or constructs a clip project on `self.session`.
     pub fn sync_after_replayo_open(&mut self) {
         self.playback.playing = false;

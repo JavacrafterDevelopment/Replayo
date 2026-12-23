@@ -190,6 +190,40 @@ impl Default for UpdateSettings {
     }
 }
 
+/// Application color theme preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemePreference {
+    pub const ALL: [ThemePreference; 3] = [
+        ThemePreference::System,
+        ThemePreference::Light,
+        ThemePreference::Dark,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreference::System => "Follow System",
+            ThemePreference::Light => "Light",
+            ThemePreference::Dark => "Dark",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemePreference::System => ThemePreference::Light,
+            ThemePreference::Light => ThemePreference::Dark,
+            ThemePreference::Dark => ThemePreference::System,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ReplayoSettings {
@@ -197,6 +231,8 @@ pub struct ReplayoSettings {
     pub audio: AudioTrackSettings,
     pub custom_games: Vec<CustomGameRule>,
     pub updates: UpdateSettings,
+    /// Color theme preference: Follow System (default), Light, or Dark.
+    pub theme: ThemePreference,
     /// Directory where clips, recordings, WAV stems, and `.fcproj` files are stored.
     pub clips_dir: Option<String>,
     /// Minimize to system tray / run quietly when window is closed.
@@ -214,6 +250,7 @@ impl Default for ReplayoSettings {
             audio: AudioTrackSettings::default(),
             custom_games: Vec::new(),
             updates: UpdateSettings::default(),
+            theme: ThemePreference::System,
             clips_dir: None,
             minimize_to_tray: false,
             launch_at_startup: false,
@@ -391,5 +428,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_preference_defaults_to_system_and_roundtrips() {
+        let settings = ReplayoSettings::default();
+        assert_eq!(settings.theme, ThemePreference::System);
+        assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
+        assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
+        assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
+
+        let raw = serde_json::to_string(&settings).unwrap();
+        let parsed: ReplayoSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.theme, ThemePreference::System);
     }
 }
