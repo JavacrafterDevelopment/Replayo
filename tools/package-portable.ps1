@@ -1,5 +1,6 @@
 param(
     [string]$BinaryPath = "target/x86_64-pc-windows-msvc/release/Replayo.exe",
+    [string]$UninstallerPath = "target/x86_64-pc-windows-msvc/release/Replayo-Uninstaller.exe",
     [string]$OutDir = "dist",
     [string]$Version = ""
 )
@@ -31,11 +32,20 @@ Copy-Item "vendor/filmcraft/LICENSE-APACHE" (Join-Path $stageDir "LICENSE-APACHE
 Copy-Item "vendor/filmcraft/ATTRIBUTION.md" (Join-Path $stageDir "ATTRIBUTION.md")
 Copy-Item "vendor/filmcraft/NOTICE" (Join-Path $stageDir "NOTICE")
 
+# Installed copies update from this zip too, and take the new uninstaller from here. It has a folder
+# of its own because a copy with an uninstaller beside it counts as installed, not as portable.
+if (-not (Test-Path $UninstallerPath)) {
+    throw "Uninstaller binary not found at $UninstallerPath (build replayo-uninstaller first)"
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "installed") | Out-Null
+Copy-Item $UninstallerPath (Join-Path $stageDir "installed/Replayo-Uninstaller.exe")
+
+$stageRoot = (Resolve-Path $stageDir).Path
 $manifestFiles = @()
-Get-ChildItem -Path $stageDir -File | Sort-Object Name | ForEach-Object {
+Get-ChildItem -Path $stageDir -File -Recurse | Sort-Object FullName | ForEach-Object {
     $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $manifestFiles += [ordered]@{
-        path   = $_.Name
+        path   = $_.FullName.Substring($stageRoot.Length + 1).Replace("\", "/")
         size   = $_.Length
         sha256 = $hash
     }
