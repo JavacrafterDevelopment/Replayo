@@ -308,13 +308,13 @@ pub fn slider(ui: &mut Ui, value: &mut u32, range: RangeInclusive<u32>, unit: &s
     ui.scope(|ui| {
         ui.spacing_mut().slider_width = SLIDER_WIDTH - 98.0;
         ui.spacing_mut().slider_rail_height = 5.0;
-        ui.visuals_mut().selection.bg_fill = pal.accent_text;
-        ui.visuals_mut().widgets.inactive.bg_fill = pal.bg_elevated;
-        ui.visuals_mut().widgets.inactive.fg_stroke.color = pal.accent_text;
         let number = ui.add_sized(
             [86.0, CONTROL_HEIGHT - 2.0],
             egui::DragValue::new(value).range(range.clone()).suffix(unit),
         );
+        ui.visuals_mut().selection.bg_fill = pal.accent_text;
+        ui.visuals_mut().widgets.inactive.bg_fill = pal.bg_elevated;
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = pal.accent_text;
         let bar = ui.add(Slider::new(value, range).show_value(false).trailing_fill(true));
         settled(&number) || settled(&bar)
     })
@@ -358,14 +358,16 @@ pub fn text_field<'a>(ui: &Ui, text: &'a mut String, hint: &str, width: f32) -> 
         .desired_width(width)
 }
 
-/// A small x that removes the thing it stands beside.
-pub fn remove_button(ui: &mut Ui, what: &str) -> bool {
+/// A small x that removes `what`, which it stands beside.
+pub fn remove_button(ui: &Ui, center: Pos2, what: &str) -> bool {
     let pal = palette(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let rect = Rect::from_center_size(center, Vec2::splat(20.0));
+    let resp = ui
+        .interact(rect, ui.scope_id().with(("remove", what)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {what}")));
     let color = if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(rect, 5.0, pal.bg_elevated);
+        ui.painter().circle_filled(center, 10.0, pal.bg_elevated);
         pal.accent_crimson
     } else {
         pal.text_muted
@@ -373,7 +375,7 @@ pub fn remove_button(ui: &mut Ui, what: &str) -> bool {
     let arm = Vec2::splat(3.5);
     let flip = Vec2::new(3.5, -3.5);
     for arm in [arm, flip] {
-        let line = [rect.center() - arm, rect.center() + arm];
+        let line = [center - arm, center + arm];
         ui.painter().line_segment(line, Stroke::new(1.5, color));
     }
     resp.clicked()

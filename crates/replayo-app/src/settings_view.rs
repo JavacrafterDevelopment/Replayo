@@ -149,11 +149,11 @@ fn show_general(
     action: &mut Option<SettingsAction>,
 ) -> bool {
     let mut dirty = false;
-    group(ui, "Appearance", "System follows the light or dark mode of Windows.", |g| {
+    group(ui, "Appearance", "Follow System uses the light or dark mode of Windows.", |g| {
         g.block(|ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                let width = ((ui.available_width() - 28.0) / 3.0).min(210.0);
+                let width = (ui.available_width() - 28.0) / 3.0;
                 for pref in ThemePreference::ALL {
                     if theme_card(ui, pref, settings.theme == pref, width) {
                         settings.theme = pref;
@@ -177,7 +177,7 @@ fn show_general(
 
 /// A small picture of Replayo in that theme, with its name below. True when the user picked it.
 fn theme_card(ui: &mut Ui, pref: ThemePreference, chosen: bool, width: f32) -> bool {
-    const PICTURE_HEIGHT: f32 = 92.0;
+    const PICTURE_HEIGHT: f32 = 104.0;
     let pal = palette(ui.ctx());
     let size = Vec2::new(width, PICTURE_HEIGHT + 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -288,7 +288,7 @@ fn show_recording(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
         });
         let size = clip_megabytes(capture.video_bitrate_mbps, capture.clip_duration_secs);
         let detail = format!(
-            "Higher looks sharper and makes bigger files. A clip of {} seconds is about {size} MB.",
+            "Higher looks sharper and makes bigger files. {} seconds of video are about {size} MB.",
             capture.clip_duration_secs
         );
         g.row("Bitrate", &detail, SLIDER_WIDTH, |ui| {
@@ -310,8 +310,8 @@ fn show_recording(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
             show_clip_length(g, &mut capture.clip_duration_secs, &mut dirty);
             dirty |= show_buffer_place(g, capture, pal);
             dirty |= g.switch(
-                "Start with Replayo",
-                "Have instant replay running as soon as Replayo opens.",
+                "Turn on when Replayo opens",
+                "Otherwise you turn it on yourself in the Capture Studio.",
                 &mut capture.auto_start_replay_buffer,
             );
             dirty |= g.switch(
@@ -483,10 +483,12 @@ fn show_voice_apps(
         });
         g.block(|ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Open now").size(12.5).color(pal.text_muted));
-                if status.open_voice_apps.is_empty() {
-                    ui.label(RichText::new("None").size(12.5).color(pal.text_muted));
-                }
+                let open = if status.open_voice_apps.is_empty() {
+                    "None of them is open right now."
+                } else {
+                    "Open right now:"
+                };
+                ui.label(RichText::new(open).size(12.5).color(pal.text_muted));
                 for app in &status.open_voice_apps {
                     pill_badge(ui, &app.name, pal.accent_discord);
                 }
@@ -499,21 +501,18 @@ fn show_voice_apps(
 /// The name of a program with a button that takes it off the list. True when that was clicked.
 fn app_chip(ui: &mut Ui, app: &str) -> bool {
     let pal = palette(ui.ctx());
-    egui::Frame::new()
-        .fill(pal.bg_card_alt)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(egui::Margin { left: 12, right: 5, top: 3, bottom: 3 })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 20.0;
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new(app).size(12.5).color(pal.text_primary));
-                remove_button(ui, app)
-            })
-            .inner
-        })
-        .inner
+    let font = egui::FontId::proportional(12.5);
+    let name = ui.painter().layout_no_wrap(app.to_owned(), font, pal.text_primary);
+    // One piece of a known size, so that a full line of chips continues on the next.
+    let size = Vec2::new(name.size().x + 42.0, 28.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 14.0, pal.bg_card_alt);
+    let line = Stroke::new(1.0, pal.border_subtle);
+    ui.painter().rect_stroke(rect, 14.0, line, StrokeKind::Inside);
+    let left = Pos2::new(rect.left() + 12.0, rect.center().y - name.size().y * 0.5);
+    ui.painter().galley(left, name, pal.text_primary);
+    let button = Pos2::new(rect.right() - 16.0, rect.center().y);
+    remove_button(ui, button, app)
 }
 
 /// Moves the program the user typed into the list, unless it is there already.
@@ -677,7 +676,7 @@ fn show_games(
             }
             g.block(|ui| {
                 ui.horizontal(|ui| {
-                    let width = ((ui.available_width() - 130.0) * 0.5).min(280.0);
+                    let width = (ui.available_width() - 104.0) * 0.5;
                     let program = "Program, such as MyGame.exe";
                     let mut entered = false;
                     for (text, hint) in
