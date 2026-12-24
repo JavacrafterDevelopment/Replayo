@@ -279,7 +279,7 @@ mod tests {
             v.encoding.add(Duration::from_millis(2));
             v.encoding.add(Duration::from_millis(4));
         }
-        let chunk = |start, frames| AudioChunk { stem_idx: 3, start, samples: vec![0.5; frames * 2] };
+        let chunk = |start, frames: usize| AudioChunk { stem_idx: 3, start, samples: vec![0.5; frames * 2] };
         stats.sound(&chunk(0, 48_000));
         stats.sound(&chunk(48_000, 48_000));
         stats.sound(&chunk(120_000, 48_000));

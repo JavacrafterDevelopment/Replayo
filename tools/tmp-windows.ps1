@@ -40,7 +40,7 @@ if (Test-Path "$env:ProgramFiles\Replayo\Replayo.exe") { Start-Process "$env:Pro
 for ($i = 0; $i -lt 6; $i++) { Shot "splash$i"; Start-Sleep -Milliseconds 900 }
 Start-Sleep 25
 State "0.3.3 installed"
-Get-ChildItem "$env:LOCALAPPDATA\Replayo\logs" | % { "== $($_.Name)"; Get-Content $_.FullName | Select-Object -First 25 }
+Get-ChildItem "$env:LOCALAPPDATA\Replayo\logs" | % { "== $($_.Name)"; Get-Content $_.FullName | Select-Object -First 120 }
 Shot "main"
 "--- 2. hotkeys and clip"
 Get-Content "$env:LOCALAPPDATA\Replayo\settings.json"
