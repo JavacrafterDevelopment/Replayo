@@ -229,7 +229,9 @@ pub fn before_input(ctx: &Context, app: &mut FilmcraftApp) {
         }
         let commands = commands.states(&app.command_states).overrides(app.session.shortcuts.overrides_for_current()).paste_reads_clipboard(true);
         let mut root = appearance::app_root_env(app, &system).scale(Scale::new(ctx.zoom_factor()));
-        if let Some(theme) = app.theme.theme(root.theme_id()) {
+        // `app_root_env` already holds the built-in themes, with dark mode's gray in them.
+        let built_in = craft::theme::builtins().iter().any(|def| &def.id == root.theme_id());
+        if !built_in && let Some(theme) = app.theme.theme(root.theme_id()) {
             root = root.library_theme(Arc::new(theme));
         }
         let mut input = FrameInput::new(root).commands(commands);

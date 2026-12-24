@@ -114,7 +114,8 @@ pub fn show_editor_view(
                         action = Some(EditorAction::ReloadCurrentClip);
                     }
                     if let Some(msg) = &editor.status_banner {
-                        ui.label(RichText::new(msg).size(11.5).color(pal.text_muted));
+                        let text = RichText::new(msg).size(11.5).color(pal.text_muted);
+                        ui.add(egui::Label::new(text).truncate());
                     }
                 });
             });
