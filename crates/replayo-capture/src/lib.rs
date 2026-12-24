@@ -851,7 +851,7 @@ fn capture_video_tick(
                 .clamp(2_000, 80_000),
         },
         frame: rt.last_frame.clone(),
-        hardware: hardware_encoder(),
+        hardware: hardware_encoder().filter(|_| settings.graphics_encoder),
     });
     rt.pace.due += slot - captured_slot;
     rt.pace.late += slot - captured_slot - 1;

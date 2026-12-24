@@ -11,6 +11,7 @@ mod encoder_check;
 mod filmcraft_audio;
 mod filmcraft_audio_in;
 mod filmcraft_host;
+mod recording_encoder;
 mod settings_view;
 mod startup;
 mod theme;
@@ -151,10 +152,11 @@ fn main() -> eframe::Result {
     let forced_mode = parse_graphics_arg(&args);
 
     let mut settings = ReplayoSettings::load();
+    let recording_problem = recording_encoder::turn_off_after_crash(&mut settings);
     let started_with = match startup::prepare(reason, &mut settings) {
         startup::Next::Open(splash, problem) => StartedWith {
             splash: Arc::new(Mutex::new(Some(splash))),
-            problem,
+            problem: recording_problem.or(problem),
             just_updated: reason.updated,
         },
         startup::Next::Exit => return Ok(()),
@@ -384,6 +386,7 @@ fn create_replayo_app(
         clips: Vec::new(),
     };
     let capture = CaptureController::start(settings.clone());
+    recording_encoder::offer(&settings);
     let studio_state = CaptureStudioState {
         visible_windows: Vec::new(),
         input_devices: Vec::new(),
@@ -492,7 +495,7 @@ impl eframe::App for ReplayoApp {
         self.poll_startup_scan();
         self.process_capture_events();
         self.process_update_state(ctx);
-        self.poll_hotkey_recorder();
+        self.poll_hotkey_recorder(ctx);
         // The first frame is on screen by the second pass.
         if ctx.cumulative_frame_nr() > 0
             && let Ok(mut splash) = self.splash.lock()
@@ -567,6 +570,7 @@ impl eframe::App for ReplayoApp {
 
     fn on_exit(&mut self) {
         self.filmcraft.on_exit();
+        recording_encoder::on_exit();
         let _ = self.settings.save();
     }
 }
@@ -776,12 +780,14 @@ impl ReplayoApp {
     }
 
     /// Follows the hotkey the user is pressing in Settings, until it is complete or they leave.
-    fn poll_hotkey_recorder(&mut self) {
+    fn poll_hotkey_recorder(&mut self, ctx: &egui::Context) {
         if self.settings_state.hotkey_target.is_none() {
             return;
         }
         if self.tab == AppTab::Settings {
             self.settings_state.recorder = self.capture.hotkeys().poll_recorder();
+            // The window itself hears nothing of media keys.
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else {
             self.capture.hotkeys().cancel_recorder();
             self.settings_state.hotkey_target = None;
@@ -1093,6 +1099,7 @@ impl ReplayoApp {
                 self.filmcraft.set_theme(self.settings.theme);
                 let _ = self.settings.save();
                 self.capture.update_settings(self.settings.clone());
+                recording_encoder::offer(&self.settings);
             }
             SettingsAction::BrowseClipsFolder => {
                 let current_dir = self.settings.clips_root();

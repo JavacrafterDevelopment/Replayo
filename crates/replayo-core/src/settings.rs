@@ -67,6 +67,8 @@ pub struct CaptureSettings {
     pub resolution: ResolutionPreset,
     pub fps: u32,
     pub video_bitrate_mbps: u32,
+    /// Encode with the graphics card where that works, which leaves the processor to the game.
+    pub graphics_encoder: bool,
     /// Instant replay buffer window length in seconds. Defaults to 30 seconds.
     pub clip_duration_secs: u32,
     /// Global hotkey for saving the instant replay clip (e.g., "F8", "Ctrl+F+Z").
@@ -95,6 +97,7 @@ impl Default for CaptureSettings {
             resolution: ResolutionPreset::Fhd1080p,
             fps: 60,
             video_bitrate_mbps: 24,
+            graphics_encoder: true,
             clip_duration_secs: 30,
             clip_hotkey: "F8".into(),
             record_hotkey: "F9".into(),

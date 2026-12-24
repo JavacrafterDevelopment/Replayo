@@ -16,7 +16,7 @@ use filmcraft_ui_egui::{GpuUnavailable, PreparedGpu, prepare_gpu};
 /// The main thread of a Windows program has 1 MB unless told otherwise. Shader compilers need more.
 const BUILD_STACK: usize = 32 << 20;
 /// How long a driver may take to fault on work it has already accepted.
-const SETTLE: Duration = Duration::from_secs(5);
+pub const SETTLE: Duration = Duration::from_secs(5);
 
 pub type Prepared = Result<PreparedGpu, GpuUnavailable>;
 

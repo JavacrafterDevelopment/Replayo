@@ -45,7 +45,7 @@ impl ThemePalette {
             accent_amber: Color32::from_rgb(245, 158, 11),
             accent_crimson: Color32::from_rgb(244, 63, 94),
             accent_green: Color32::from_rgb(16, 185, 129),
-            accent_discord: Color32::from_rgb(88, 101, 242),
+            accent_discord: Color32::from_rgb(59, 130, 246),
             text_primary: Color32::from_rgb(243, 243, 245),
             text_secondary: Color32::from_rgb(180, 180, 185),
             text_muted: Color32::from_rgb(133, 133, 139),

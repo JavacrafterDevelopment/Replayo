@@ -721,10 +721,16 @@ mod win {
             let _com = ComScope::enter();
             let _priority = thread_priority::audio();
             let mut clock = StemClock::default();
+            let mut last_error = String::new();
             // The device goes away when headphones are unplugged or the default device changes.
             while !stop.load(Ordering::Relaxed) {
                 if let Err(err) = capture_stem(mode, stem_idx, &stop, &runtime, &mut clock) {
-                    log::warn!("Audio capture of track {} stopped: {err}", stem_idx + 1);
+                    let err = err.to_string();
+                    // Without a sound device this repeats every second.
+                    if err != last_error {
+                        log::warn!("Audio capture of track {} stopped: {err}", stem_idx + 1);
+                        last_error = err;
+                    }
                 }
                 runtime.meters.clear_peak(stem_idx);
                 for _ in 0..20 {
