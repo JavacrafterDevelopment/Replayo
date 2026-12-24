@@ -767,6 +767,9 @@ mod win {
             let mut trouble = Repeating::default();
             // The device goes away when headphones are unplugged or the default device changes.
             while !stop.load(Ordering::Relaxed) {
+                if !trouble.is_open() {
+                    log::debug!("Opening sound track \"{}\": {mode:?}", STEMS[stem_idx]);
+                }
                 if let Err(err) = capture_stem(mode, stem_idx, &stop, &runtime, &mut clock) {
                     // Without a sound device this repeats every second.
                     if let Some(err) = trouble.problem(&err) {
@@ -796,7 +799,6 @@ mod win {
         clock: &mut StemClock,
     ) -> Result<(), String> {
         let started = Instant::now();
-        log::debug!("Opening sound track \"{}\": {mode:?}", STEMS[stem_idx]);
         let (client, src_rate, channels) = open_stem_client(mode)?;
         if channels == 0 {
             return Err("the device has no channels".to_owned());
@@ -808,7 +810,7 @@ mod win {
         unsafe { client.Start() }.map_err(|e| format!("Start: {e}"))?;
 
         log::info!(
-            "Sound track \"{}\" is open: {src_rate} Hz, {channels} channels, after {} ms",
+            "Sound track \"{}\" is open: {src_rate} Hz, {channels} channels, after {} ms, {mode:?}",
             STEMS[stem_idx],
             started.elapsed().as_millis()
         );
