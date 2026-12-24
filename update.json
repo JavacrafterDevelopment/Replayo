@@ -1,29 +1,29 @@
 {
+  "schema": 1,
   "channels": {
     "stable": {
-      "version": "0.3.2",
-      "tag": "v0.3.2",
-      "notes": "Automated Replayo v0.3.2 build (Portable Zip + MSI + separated multi-track FilmCraft editor).",
-      "published_at": "2026-12-24T07:43:12Z",
+      "version": "0.3.3",
+      "tag": "v0.3.3",
+      "notes": "Automated Replayo v0.3.3 build (Portable Zip + MSI + separated multi-track FilmCraft editor).",
+      "published_at": "2026-12-24T12:57:55Z",
       "asset_name": "Replayo-windows-x64.zip",
-      "asset_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.2/Replayo-windows-x64.zip",
-      "sha256": "c34169d29f8a5a676e84e0d8a3642eea900fab7c5dc46a9ce18a4f0fd1858ea7",
-      "msi_name": "Replayo-0.3.2-x64.msi",
-      "msi_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.2/Replayo-0.3.2-x64.msi",
-      "msi_sha256": "9870649d7341de6f92dd47037c9784807fcbdd098888bf54f3d71ac949d285a0"
+      "asset_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.3/Replayo-windows-x64.zip",
+      "sha256": "c91463f5ca05fbf04992a0a9a3c5336fe8b075266ad2a69b43eb460f01e242db",
+      "msi_name": "Replayo-0.3.3-x64.msi",
+      "msi_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.3/Replayo-0.3.3-x64.msi",
+      "msi_sha256": "fc27f6406dd4b27805357382b46d3ad809c86cebc8f5bd7099051b17b42c98d6"
     },
     "beta": {
-      "version": "0.3.2",
-      "tag": "v0.3.2",
-      "notes": "Automated Replayo v0.3.2 build (Portable Zip + MSI + separated multi-track FilmCraft editor).",
-      "published_at": "2026-12-24T07:43:12Z",
+      "version": "0.3.3",
+      "tag": "v0.3.3",
+      "notes": "Automated Replayo v0.3.3 build (Portable Zip + MSI + separated multi-track FilmCraft editor).",
+      "published_at": "2026-12-24T12:57:55Z",
       "asset_name": "Replayo-windows-x64.zip",
-      "asset_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.2/Replayo-windows-x64.zip",
-      "sha256": "c34169d29f8a5a676e84e0d8a3642eea900fab7c5dc46a9ce18a4f0fd1858ea7",
-      "msi_name": "Replayo-0.3.2-x64.msi",
-      "msi_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.2/Replayo-0.3.2-x64.msi",
-      "msi_sha256": "9870649d7341de6f92dd47037c9784807fcbdd098888bf54f3d71ac949d285a0"
+      "asset_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.3/Replayo-windows-x64.zip",
+      "sha256": "c91463f5ca05fbf04992a0a9a3c5336fe8b075266ad2a69b43eb460f01e242db",
+      "msi_name": "Replayo-0.3.3-x64.msi",
+      "msi_url": "https://github.com/JavacrafterDevelopment/Replayo/releases/download/v0.3.3/Replayo-0.3.3-x64.msi",
+      "msi_sha256": "fc27f6406dd4b27805357382b46d3ad809c86cebc8f5bd7099051b17b42c98d6"
     }
-  },
-  "schema": 1
+  }
 }
