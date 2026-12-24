@@ -1,0 +1,24 @@
+name: Temporary encoder check
+on:
+  push:
+    branches: [claude/project-thread-u12zxk]
+    paths: [.github/workflows/tmp-encoder.yml]
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  encoder:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: tmp-encoder }
+      - run: cargo test --locked -p replayo-capture --no-run
+      - shell: pwsh
+        run: |
+          function Go($mode) { $env:REPLAYO_MF = $mode; cargo test --locked -q -p replayo-capture -- --ignored --nocapture mf_memory 2>&1 | Select-String "MF |=|panick" | % { "OUT $_" } }
+          foreach ($m in "", "lowlat", "threads=1", "threads=2", "threads=3", "lowlat,threads=2", "refs=1", "speed=0", "speed=0,refs=1,threads=2") { Go $m }
+          $env:SMALL = "1"
+          foreach ($m in "", "lowlat", "threads=1", "threads=2", "refs=1", "speed=0") { Go $m }
