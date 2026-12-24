@@ -46,6 +46,11 @@ Get-Content "$env:LOCALAPPDATA\Replayo\settings.json"
 [K]::Press(0x77); Start-Sleep -Milliseconds 700; Shot "pill"; Start-Sleep 12
 $docs = [Environment]::GetFolderPath("MyDocuments")
 Get-ChildItem "$docs\Replayo" -Recurse -File -EA 0 | % { "$($_.FullName) $($_.Length)" }
+foreach ($f in Get-ChildItem "$docs\Replayo" -Recurse -Filter clip.mp4) {
+  $s = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)); "SHOT-BEGIN clip"
+  for ($i = 0; $i -lt $s.Length; $i += 60000) { "B64 " + $s.Substring($i, [Math]::Min(60000, $s.Length - $i)) }
+  "SHOT-END clip"
+}
 Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 6
 State "closed"
 "log:"; Logs 120
@@ -59,7 +64,12 @@ Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 6
 Copy-Item dist\old.exe "$env:LOCALAPPDATA\Programs\Replayo\Replayo.exe" -Force
 Start-Process "$env:LOCALAPPDATA\Programs\Replayo\Replayo.exe"
 for ($i = 0; $i -lt 8; $i++) { Shot "update$i"; Start-Sleep -Milliseconds 500 }
-Start-Sleep 25
+for ($i = 0; $i -lt 100; $i++) {
+  $l = Logs 400 | Select-String "Replayo 0.3.2$" | Select-Object -Last 1
+  if ($l) { "restarted after $i s more: $l"; break }; Start-Sleep 1
+}
+Start-Sleep 12
+Shot "updated"
 State "updated"
 "log:"; Logs 40
 Get-ChildItem "$env:LOCALAPPDATA\Programs\Replayo" -Recurse | % { "$($_.FullName) $($_.Length)" }
