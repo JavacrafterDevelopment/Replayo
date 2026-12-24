@@ -638,9 +638,7 @@ impl FilmcraftApp {
         if self.playback.playing || self.source_playback.clock.playing || self.session.trim_play.active() {
             return false;
         }
-        let (_, budget) = self.frames.cache_usage();
-        self.frames.set_cache_budget(0);
-        self.frames.set_cache_budget(budget);
+        self.frames.drop_finished();
         true
     }
 

@@ -520,7 +520,7 @@ mod win {
         SelectObject,
     };
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
         MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
@@ -1339,6 +1339,8 @@ mod win {
         // left to choose its own (possibly very long) group would keep old video in memory.
         // No B-pictures either: they arrive out of order, and showing them as they arrive makes motion
         // jump back and forth.
+        // And one picture at a time, with all threads. By itself, the encoder works on one for each
+        // thread, which took 280 MB more at 4K with four threads and was not faster or better.
         if let Ok(codec) = transform.cast::<ICodecAPI>() {
             // SAFETY: `codec` is a valid interface and both arguments outlive the call.
             if let Err(err) = unsafe {
@@ -1352,22 +1354,11 @@ mod win {
             } {
                 log::warn!("H264 encoder did not accept a B-picture count: {err}");
             }
-            let mode = std::env::var("REPLAYO_MF").unwrap_or_default();
-            for part in mode.split(',').filter(|p| !p.is_empty()) {
-                let (key, value) = part.split_once('=').unwrap_or((part, "1"));
-                let n: u32 = value.parse().unwrap();
-                use windows::Win32::Media::MediaFoundation::*;
-                let r = unsafe {
-                    match key {
-                        "lowlat" => codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)),
-                        "threads" => codec.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(n)),
-                        "speed" => codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(n)),
-                        "refs" => codec.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(n)),
-                        "buffer" => codec.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(n)),
-                        _ => panic!("{key}"),
-                    }
-                };
-                println!("  {key}={n}: {r:?}");
+            // SAFETY: As above.
+            if let Err(err) = unsafe {
+                codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))
+            } {
+                log::warn!("H264 encoder did not accept working on one picture at a time: {err}");
             }
         }
 
@@ -1563,83 +1554,5 @@ mod tests {
         let (sps, pps) = enc.sps_pps();
         assert!(!sps.is_empty());
         assert!(!pps.is_empty());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "temporary"]
-    #[allow(unsafe_code)]
-    fn mf_memory() {
-        use std::time::Instant;
-        let memory = || {
-            let mut m = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
-            let size = size_of_val(&m) as u32;
-            unsafe {
-                windows::Win32::System::ProcessStatus::K32GetProcessMemoryInfo(
-                    windows::Win32::System::Threading::GetCurrentProcess(), &mut m, size).unwrap();
-            }
-            (m.PagefileUsage >> 20, m.WorkingSetSize >> 20)
-        };
-        let (w, h, kbps) = if std::env::var("SMALL").is_ok() { (1920usize, 1080usize, 24_000) } else { (3840, 2160, 60_000) };
-        // A blotchy world with fine grain that the view moves over.
-        let (ww, wh) = (w + 1024, h + 512);
-        let mut r = 1u32;
-        let mut rnd = || { r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); r >> 16 };
-        let coarse: Vec<u32> = (0..(ww / 32 + 2) * (wh / 32 + 2)).map(|_| rnd() % 170 + 30).collect();
-        let cw = ww / 32 + 2;
-        let mut world = vec![0u8; ww * wh];
-        for y in 0..wh { for x in 0..ww {
-            let (a, b, fx, fy) = (x / 32, y / 32, x as u32 % 32, y as u32 % 32);
-            let c = |i: usize, j: usize| coarse[j * cw + i];
-            let v = (c(a, b) * (32 - fx) + c(a + 1, b) * fx) * (32 - fy) + (c(a, b + 1) * (32 - fx) + c(a + 1, b + 1) * fx) * fy;
-            world[y * ww + x] = (v / 1024 + rnd() % 24) as u8;
-        } }
-        let mut pic = crate::video_capture::blank_yuv(w as u32, h as u32);
-        let before = memory();
-        let mut enc = crate::video_capture::win::MfH264Encoder::new(w as u32, h as u32, 60, kbps).unwrap();
-        let opened = memory();
-        let (mut took, mut out, mut held, mut peak) = (0.0, Vec::new(), 0, (0, 0));
-        let view = |n: usize| ((n * 7) % 1000, (n * 3) % 500);
-        let frames = 150;
-        for n in 0..frames {
-            let (dx, dy) = view(n);
-            for y in 0..h { pic.y[y * w..][..w].copy_from_slice(&world[(y + dy) * ww + dx..][..w]); }
-            let t = Instant::now();
-            out.extend(enc.encode_yuv(&pic, n as i64 * 1500, 1500).unwrap());
-            took += t.elapsed().as_secs_f64() * 1e3;
-            held = held.max(n + 1 - out.len());
-            peak = peak.max(memory());
-        }
-        let after = memory();
-        let t = Instant::now();
-        out.extend(enc.flush(1500));
-        let flush = t.elapsed().as_secs_f64() * 1e3;
-        let bytes: usize = out.iter().map(|p| p.avcc_data.len()).sum();
-        // Quality of some pictures.
-        let mut dec = craft_video::h264::decode::Decoder::with_threads(4);
-        let (sps, pps) = enc.sps_pps();
-        let mut stream: Vec<u8> = [&[0, 0, 0, 1][..], &sps, &[0, 0, 0, 1], &pps].concat();
-        let (mut sq, mut count) = (0u64, 0u64);
-        for (n, p) in out.iter().enumerate().take(100) {
-            let mut at = 0;
-            while at + 4 <= p.avcc_data.len() {
-                let len = u32::from_be_bytes(p.avcc_data[at..at + 4].try_into().unwrap()) as usize;
-                stream.extend([0, 0, 0, 1]);
-                stream.extend(&p.avcc_data[at + 4..at + 4 + len]);
-                at += 4 + len;
-            }
-            for d in dec.decode(&stream, n as i64).unwrap() {
-                if d.pts % 9 != 5 { continue; }
-                let (dx, dy) = view(d.pts as usize);
-                for y in 0..h { for x in 0..w {
-                    let e = i64::from(d.y[y * d.y_stride + x]) - i64::from(world[(y + dy) * ww + dx + x]);
-                    sq += (e * e) as u64; count += 1;
-                } }
-            }
-            stream.clear();
-        }
-        let psnr = 10.0 * (255.0f64 * 255.0 / (sq as f64 / count.max(1) as f64)).log10();
-        println!("MF {w}x{h} {:?}: before {before:?} opened {opened:?} after {after:?} peak {peak:?} MB (committed, resident); {:.1} ms a picture, flush {flush:.0} ms, held back {held}, {} pictures, {:.1} Mbit/s, PSNR {psnr:.2} dB",
-            std::env::var("REPLAYO_MF"), took / frames as f64, out.len(), bytes as f64 * 8.0 * 60.0 / frames as f64 / 1e6);
     }
 }
