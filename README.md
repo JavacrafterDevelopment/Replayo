@@ -6,7 +6,7 @@ A Windows-first Rust game clipping and multi-track recording studio inspired by 
 
 - **Automatic Game Recognition**: Detects active games via Win32 foreground/visible window monitoring paired with a built-in competitive & AAA catalog plus custom process rules.
 - **Dashboard Hover-to-Scrub Preview**: Move your cursor left-to-right across any clip tile on the Clips & Library dashboard to smoothly scrub through frames before opening it.
-- **Instant Replay + Plain Session Recording**: Rolling replay buffer defaulting to **30 seconds** (`F8`), plus full-session unlimited recording (`F9`) and instant microphone mute (`F10`). A small notice at the top right of the game tells how many seconds were saved.
+- **Instant Replay + Plain Session Recording**: Rolling replay buffer defaulting to **30 seconds** (`F8`), plus full-session unlimited recording (`F9`) and instant microphone mute (`F10`). A small notice at the top right of the game tells how many seconds were saved. The last moments are kept in a temporary file rather than in RAM; a setting keeps them in RAM instead.
 - **Hotkeys of Up to 3 Keys**: Press the keys you want in Settings (`F8`, `Fn+F8`, `Ctrl+F+Z`). They use Windows Raw Input and `RegisterHotKey`, never keyboard hooks.
 - **Separated Audio Tracks + Bundled FilmCraft**:
   - `V1 - Game Video`: the recorded picture (DXGI Desktop Duplication / GDI fallback, NVIDIA NVENC, Media Foundation H.264 or `craft-video`)

@@ -91,38 +91,31 @@ impl YuvPlanes {
         out
     }
 
-    /// The picture as RGB rows, shrunk to fit `max_w` x `max_h`.
+    /// The picture as RGB rows, shrunk to fit `max_w` x `max_h`. The encoder waits meanwhile, so
+    /// each pixel is the mean of 3 x 3 of those it stands for, and not of all.
     pub fn still(&self, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
         let (w, h) = fit_dims(self.width, self.height, max_w, max_h);
         let (sw, sh) = (self.width as usize, self.height as usize);
-        // Averages the pixels that each one of the still stands for, looking at 4 x 4 at most.
-        let mean = |plane: &[u8], (pw, ph): (usize, usize), x: usize, y: usize| {
-            let span = |at: usize, len: usize, of: u32| {
-                let start = at * len / of as usize;
-                let end = ((at + 1) * len / of as usize).clamp(start + 1, len.max(start + 1));
-                (start..end).step_by((end - start).div_ceil(4))
-            };
-            let (mut sum, mut count) = (0u32, 0u32);
-            for sy in span(y, ph, h) {
-                let line = &plane[sy * pw..][..pw];
-                for sx in span(x, pw, w) {
-                    sum += u32::from(line[sx]);
-                    count += 1;
-                }
-            }
-            sum as f32 / count.max(1) as f32
+        // The middles of the first, second and last third of what pixel `at` stands for.
+        let thirds = |at: u32, len: usize, of: u32| -> [usize; 3] {
+            [1, 3, 5].map(|part| (at as usize * 6 + part) * len / (of as usize * 6))
         };
+        let columns: Vec<[usize; 3]> = (0..w).map(|x| thirds(x, sw, w)).collect();
         let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let luma = (mean(&self.y, (sw, sh), x, y) - 16.0) * (255.0 / 219.0);
-                let u = (mean(&self.u, (sw / 2, sh / 2), x, y) - 128.0) * (255.0 / 224.0);
-                let v = (mean(&self.v, (sw / 2, sh / 2), x, y) - 128.0) * (255.0 / 224.0);
-                rgb.extend([
-                    (luma + 1.5748 * v).round() as u8,
-                    (luma - 0.1873 * u - 0.4681 * v).round() as u8,
-                    (luma + 1.8556 * u).round() as u8,
-                ]);
+        for y in 0..h {
+            let rows = thirds(y, sh, h);
+            let luma = rows.map(|row| &self.y[row * sw..][..sw]);
+            let chroma = |plane| -> &[u8] { &Vec::as_slice(plane)[rows[1] / 2 * (sw / 2)..][..sw / 2] };
+            let (us, vs) = (chroma(&self.u), chroma(&self.v));
+            for xs in &columns {
+                let sum: i32 = luma.iter().flat_map(|row| xs.map(|x| i32::from(row[x]))).sum();
+                // BT.709 back from limited range, in 1/1024.
+                let light = (sum / 9 - 16) * 1192 + 512;
+                let (u, v) = (i32::from(us[xs[1] / 2]) - 128, i32::from(vs[xs[1] / 2]) - 128);
+                rgb.extend(
+                    [light + 1836 * v, light - 218 * u - 546 * v, light + 2163 * u]
+                        .map(|c| (c >> 10).clamp(0, 255) as u8),
+                );
             }
         }
         (w, h, rgb)

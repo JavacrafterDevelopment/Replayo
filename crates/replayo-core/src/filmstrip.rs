@@ -6,6 +6,8 @@ use std::sync::Arc;
 use filmcraft_codecs::Mp4Source;
 use filmcraft_engine::FsServices;
 use filmcraft_engine::Services as _;
+use filmcraft_frame::VideoFrame;
+use filmcraft_media::cancel::with_background;
 use filmcraft_media::{FrameRequest, MediaSource};
 use filmcraft_time::Tick;
 use image::imageops::FilterType;
@@ -53,6 +55,11 @@ fn open_mp4(mp4_path: &Path) -> Result<Mp4Source, String> {
     Mp4Source::open_reader(&path_str, reader).map_err(|e| format!("failed to probe MP4 {}: {e}", mp4_path.display()))
 }
 
+/// Decodes on a few threads. Each one holds uncompressed pictures, 12 MB apiece at 4K.
+fn preview_frame(source: &Mp4Source, time: Tick, scale: f32) -> filmcraft_media::Result<Arc<VideoFrame>> {
+    with_background(true, || source.video_frame(FrameRequest { time, scale }))
+}
+
 /// Frees what decoding videos leaves behind for the next one: decoded frames, decoders and the
 /// buffers they reuse. Whatever is in use stays.
 pub fn free_decoders() {
@@ -73,7 +80,7 @@ pub fn load_or_create_poster(video_path: &Path, poster_path: &Path, at_ms: u64) 
     let source = open_mp4(video_path)?;
     let end = source.info().duration.0.max(1);
     let at = Tick::from_seconds_f64(at_ms as f64 / 1000.0).0.clamp(0, end - 1);
-    let decode = |time: Tick| source.video_frame(FrameRequest { time, scale: 0.5 });
+    let decode = |time: Tick| preview_frame(&source, time, 0.5);
     let frame = decode(Tick(at))
         .or_else(|_| decode(Tick::ZERO))
         .map_err(|e| format!("failed decoding card picture: {e}"))?;
@@ -120,15 +127,11 @@ pub fn generate_filmstrip_from_mp4(mp4_path: &Path, out_path: &Path, frame_count
         };
         // Avoid requesting the exact last tick where the last frame might already have ended.
         let tick = Tick(((duration_ticks as f64 * frac * 0.96).round() as i64).clamp(0, duration_ticks - 1));
-        let req = FrameRequest { time: tick, scale: 0.35 };
-        let frame = match source.video_frame(req) {
+        let frame = match preview_frame(&source, tick, 0.35) {
             Ok(f) => f,
-            Err(_) => {
-                // Fallback to tick 0 if a late keyframe seek failed.
-                source
-                    .video_frame(FrameRequest { time: Tick::ZERO, scale: 0.35 })
-                    .map_err(|e| format!("failed decoding preview frame: {e}"))?
-            }
+            // Fallback to tick 0 if a late keyframe seek failed.
+            Err(_) => preview_frame(&source, Tick::ZERO, 0.35)
+                .map_err(|e| format!("failed decoding preview frame: {e}"))?,
         };
 
         let raw_rgba = frame.to_rgba8();
