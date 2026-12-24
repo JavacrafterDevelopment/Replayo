@@ -124,6 +124,7 @@ impl CaptureStats {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn sound_lost(&self, stem_idx: usize) {
         if let Some(counts) = lock(&self.audio).get_mut(stem_idx) {
             counts.lost += 1;
