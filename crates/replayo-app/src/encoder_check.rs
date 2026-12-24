@@ -5,12 +5,14 @@
 //! close Replayo with it, so [`run_child`] asks the drivers and [`start`] collects the answers.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
 
 use filmcraft_platform::encoder_check::{Check, answers_come_from_elsewhere, report_working};
+
+use crate::recording_encoder;
 
 /// Starts Replayo as the checking process. The names of the checks follow it.
 const CHILD_ARG: &str = "--check-encoders";
@@ -19,19 +21,60 @@ const WORKS: &str = "works ";
 /// Every check was answered. What the drivers do while the process ends no longer matters.
 const DONE: &str = "done";
 /// Longest wait for one answer. A driver that takes longer is treated as faulty.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A second Replayo process that asks a driver something, ended when this is dropped.
+pub struct CheckingProcess {
+    child: Child,
+    pub lines: Receiver<String>,
+}
+
+impl CheckingProcess {
+    pub fn start(args: &[&str]) -> std::io::Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let (tx, lines) = channel();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = thread::Builder::new().spawn(move || {
+                let lines = BufReader::new(stdout).lines().map_while(Result::ok);
+                for line in lines {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        Ok(Self { child, lines })
+    }
+}
+
+impl Drop for CheckingProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 /// Runs the checks named in `args` if this process was started for that.
 pub fn run_child(args: &[String]) -> bool {
-    let Some(at) = args.iter().position(|a| a == CHILD_ARG) else {
+    let recording = args.iter().any(|a| a == recording_encoder::CHILD_ARG);
+    let checks = args.iter().position(|a| a == CHILD_ARG);
+    if !recording && checks.is_none() {
         return false;
-    };
+    }
     // A driver that never answers must not keep this process alive after Replayo has closed.
     let _ = thread::Builder::new().spawn(|| {
         thread::sleep(ANSWER_TIMEOUT * 4);
         std::process::exit(1);
     });
-    for check in args[at + 1..].iter().filter_map(|n| Check::from_name(n)) {
+    if recording {
+        recording_encoder::answer_trial();
+        return true;
+    }
+    let names = checks.map_or(&[][..], |at| &args[at + 1..]);
+    for check in names.iter().filter_map(|n| Check::from_name(n)) {
         say(ASKING, check.name());
         if check.ask() {
             say(WORKS, check.name());
@@ -41,7 +84,7 @@ pub fn run_child(args: &[String]) -> bool {
     true
 }
 
-fn say(what: &str, check: &str) {
+pub fn say(what: &str, check: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{what}{check}");
     let _ = out.flush();
@@ -92,32 +135,12 @@ enum Outcome {
 }
 
 fn ask_in_child(checks: &[Check]) -> Outcome {
-    let spawned = std::env::current_exe().and_then(|exe| {
-        Command::new(exe)
-            .arg(CHILD_ARG)
-            .args(checks.iter().map(|c| c.name()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-    });
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(err) => return Outcome::Unavailable(err.to_string()),
-    };
-    let (tx, rx) = channel();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = thread::Builder::new().spawn(move || {
-            let lines = BufReader::new(stdout).lines().map_while(Result::ok);
-            for line in lines {
-                let _ = tx.send(line);
-            }
-        });
+    let mut args = vec![CHILD_ARG];
+    args.extend(checks.iter().map(|c| c.name()));
+    match CheckingProcess::start(&args) {
+        Ok(process) => read_answers(&process.lines),
+        Err(err) => Outcome::Unavailable(err.to_string()),
     }
-    let outcome = read_answers(&rx);
-    let _ = child.kill();
-    let _ = child.wait();
-    outcome
 }
 
 /// Passes on what works until the process is done, ends or stops answering.

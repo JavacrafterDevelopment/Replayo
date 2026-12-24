@@ -11,6 +11,7 @@ mod encoder_check;
 mod filmcraft_audio;
 mod filmcraft_audio_in;
 mod filmcraft_host;
+mod recording_encoder;
 mod settings_view;
 mod startup;
 mod theme;
@@ -151,10 +152,11 @@ fn main() -> eframe::Result {
     let forced_mode = parse_graphics_arg(&args);
 
     let mut settings = ReplayoSettings::load();
+    let recording_problem = recording_encoder::turn_off_after_crash(&mut settings);
     let started_with = match startup::prepare(reason, &mut settings) {
         startup::Next::Open(splash, problem) => StartedWith {
             splash: Arc::new(Mutex::new(Some(splash))),
-            problem,
+            problem: recording_problem.or(problem),
             just_updated: reason.updated,
         },
         startup::Next::Exit => return Ok(()),
@@ -384,6 +386,7 @@ fn create_replayo_app(
         clips: Vec::new(),
     };
     let capture = CaptureController::start(settings.clone());
+    recording_encoder::offer(&settings);
     let studio_state = CaptureStudioState {
         visible_windows: Vec::new(),
         input_devices: Vec::new(),
@@ -567,6 +570,7 @@ impl eframe::App for ReplayoApp {
 
     fn on_exit(&mut self) {
         self.filmcraft.on_exit();
+        recording_encoder::on_exit();
         let _ = self.settings.save();
     }
 }
@@ -1095,6 +1099,7 @@ impl ReplayoApp {
                 self.filmcraft.set_theme(self.settings.theme);
                 let _ = self.settings.save();
                 self.capture.update_settings(self.settings.clone());
+                recording_encoder::offer(&self.settings);
             }
             SettingsAction::BrowseClipsFolder => {
                 let current_dir = self.settings.clips_root();
