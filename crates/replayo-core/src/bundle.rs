@@ -12,7 +12,7 @@ use crate::library::{AudioStemKind, ClipEntry, VIDEO_TRACK_NAME};
 /// multi-track project directly in `session` with:
 /// - `V1 - Game Video` (`clip.mp4` video stream only)
 /// - `A1 - Game Audio` (`game.wav`)
-/// - `A2 - Discord` (`discord.wav`)
+/// - `A2 - Voice Chat` (`discord.wav`)
 /// - `A3 - Other Sounds` (`other.wav`)
 /// - `A4 - Mic Input` (`mic.wav`)
 ///
@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(seq.video_tracks[0].items.len(), 1);
         assert_eq!(seq.audio_tracks.len(), 4);
         assert_eq!(seq.audio_tracks[0].name, "A1 - Game Audio");
-        assert_eq!(seq.audio_tracks[1].name, "A2 - Discord");
+        assert_eq!(seq.audio_tracks[1].name, "A2 - Voice Chat");
         assert_eq!(seq.audio_tracks[2].name, "A3 - Other Sounds");
         assert_eq!(seq.audio_tracks[3].name, "A4 - Mic Input");
         assert!(seq.audio_tracks.iter().all(|t| t.items.len() == 1));

@@ -10,7 +10,6 @@ use crate::theme::{palette, pill_badge};
 #[derive(Default)]
 pub struct EditorHostState {
     pub active_clip: Option<ClipEntry>,
-    pub status_banner: Option<String>,
 }
 
 pub enum EditorAction {
@@ -26,12 +25,6 @@ pub fn load_clip_into_filmcraft(
 ) -> Result<(), String> {
     open_clip_in_filmcraft_session(&mut filmcraft.session, &clip)?;
     filmcraft.sync_after_replayo_open();
-    editor.status_banner = Some(format!(
-        "Loaded {} ({}) with {} audio track(s)",
-        clip.title,
-        clip.game_name,
-        clip.stems.len()
-    ));
     editor.active_clip = Some(clip);
     Ok(())
 }
@@ -112,10 +105,6 @@ pub fn show_editor_view(
                             .clicked()
                     {
                         action = Some(EditorAction::ReloadCurrentClip);
-                    }
-                    if let Some(msg) = &editor.status_banner {
-                        let text = RichText::new(msg).size(11.5).color(pal.text_muted);
-                        ui.add(egui::Label::new(text).truncate());
                     }
                 });
             });

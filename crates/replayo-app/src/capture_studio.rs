@@ -330,7 +330,7 @@ fn show_audio_isolation_col(
 
         // Only list Discord / voice chat when a voice app is ACTUALLY OPEN on the computer.
         if let Some(voice_app) = status.open_voice_apps.first() {
-            let title = format!("A2 - Discord ({})", voice_app.name);
+            let title = format!("A2 - Voice Chat ({})", voice_app.name);
             let sub = format!(
                 "Detected open ({} • PID {}) — kept on a track of its own",
                 voice_app.exe_name, voice_app.pid

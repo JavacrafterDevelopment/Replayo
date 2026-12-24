@@ -147,6 +147,10 @@ fn main() -> eframe::Result {
         Launch::Start(guard) => guard,
         Launch::AlreadyRunning => return Ok(()),
     };
+    if reason.replaces_running_copy() {
+        // The other copy lets go of its log and its program file only as its process ends.
+        std::thread::sleep(Duration::from_millis(500));
+    }
     start_log(&logs_dir);
     cleanup_after_update();
     let forced_mode = parse_graphics_arg(&args);

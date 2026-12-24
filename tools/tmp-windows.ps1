@@ -40,6 +40,7 @@ if (Test-Path "$env:ProgramFiles\Replayo\Replayo.exe") { Start-Process "$env:Pro
 for ($i = 0; $i -lt 6; $i++) { Shot "splash$i"; Start-Sleep -Milliseconds 900 }
 Start-Sleep 25
 State "0.3.3 installed"
+Get-ChildItem "$env:LOCALAPPDATA\Replayo\logs" | % { "== $($_.Name)"; Get-Content $_.FullName | Select-Object -First 25 }
 Shot "main"
 "--- 2. hotkeys and clip"
 Get-Content "$env:LOCALAPPDATA\Replayo\settings.json"
@@ -64,8 +65,8 @@ Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 6
 Copy-Item dist\old.exe "$env:LOCALAPPDATA\Programs\Replayo\Replayo.exe" -Force
 Start-Process "$env:LOCALAPPDATA\Programs\Replayo\Replayo.exe"
 for ($i = 0; $i -lt 8; $i++) { Shot "update$i"; Start-Sleep -Milliseconds 500 }
-for ($i = 0; $i -lt 100; $i++) {
-  $l = Logs 400 | Select-String "Replayo 0.3.2$" | Select-Object -Last 1
+for ($i = 0; $i -lt 60; $i++) {
+  $l = Get-Content "$env:LOCALAPPDATA\Replayo\logs\*.log" | Select-String "Replayo 0.3.2$" | Select-Object -Last 1
   if ($l) { "restarted after $i s more: $l"; break }; Start-Sleep 1
 }
 Start-Sleep 12
