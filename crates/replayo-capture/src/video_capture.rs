@@ -1354,11 +1354,19 @@ mod win {
             } {
                 log::warn!("H264 encoder did not accept a B-picture count: {err}");
             }
-            // SAFETY: As above.
-            if let Err(err) = unsafe {
-                codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))
-            } {
-                log::warn!("H264 encoder did not accept working on one picture at a time: {err}");
+            for part in std::env::var("REPLAYO_MF").unwrap_or_default().split(',') {
+                use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncNumWorkerThreads;
+                let (key, value) = part.split_once('=').unwrap_or((part, "1"));
+                let n: u32 = value.parse().unwrap_or(1);
+                // SAFETY: As above.
+                let result = unsafe {
+                    match key {
+                        "lowlat" => codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)),
+                        "threads" => codec.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(n)),
+                        _ => Ok(()),
+                    }
+                };
+                log::info!("Encoder trial {key} {n}: {result:?}");
             }
         }
 

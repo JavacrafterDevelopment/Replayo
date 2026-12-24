@@ -100,60 +100,21 @@ public class Noise : Form { Bitmap[] b = new Bitmap[8]; int n;
 $noise = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$pwd/noise.ps1" -PassThru -WindowStyle Hidden -RedirectStandardError "$pwd/noise.err"
 Start-Sleep 5
 Get-Content "$pwd/noise.err" | Select-Object -First 5
-"--- buffer off, no clips"
-Start-App $off; Start-Sleep 10
-Measure-It "window only" -Detail
-Stop-App
-"--- buffer on, 1080p"
-Start-App (Settings '{}'); Start-Sleep 40
-Measure-It "1080p buffering, full"
-[W]::Key(0x77); Start-Sleep 12
-Measure-It "1080p, 12 s after a clip"
-Shot "clip"
-Stop-App
-"--- 4K"
-$4k = '"resolution":"uhd4k","videoBitrateMbps":60'
-Start-App (Settings "{$4k}"); Start-Sleep 45
-Measure-It "4K buffering, full" -Detail
-[W]::Key(0x77); Start-Sleep 3
-Measure-It "4K, 3 s after a clip"
-Start-Sleep 14
-Measure-It "4K, 17 s after a clip" -Detail
-Stop-App
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
-"left in the buffer folder: " + (Get-ChildItem "$data\replay-buffer" -EA 0 | Measure-Object Length -Sum | % { "$($_.Count) files" })
-"--- 4K, buffer in RAM"
-Start-App (Settings "{$4k,`"bufferInMemory`":true}"); Start-Sleep 45
-Measure-It "4K buffering in RAM, full"
-Stop-App
-Stop-Process $noise -Force -EA 0
-"--- editor with the 4K clip"
-$clips = "$data\clips"
-Get-ChildItem $clips -Directory | % { "clip: $($_.Name): " + ((Get-ChildItem $_.FullName | % { "$($_.Name) $($_.Length)" }) -join ", ") }
-Start-App $off; Start-Sleep 4
-[W]::Click(400, 330); Start-Sleep 25
-Measure-It "editor with a 4K clip" -Detail
-Shot "editor"
-[W]::Key(0x20); Start-Sleep 8; [W]::Key(0x20); Start-Sleep 2
-Measure-It "editor after playing"
-[W]::Click(110, 124); Start-Sleep 12
-Measure-It "library, 12 s after the editor" -Detail
-[W]::SetCursorPos(400, 300) | Out-Null; Start-Sleep 2
-Shot "hover"
-Stop-App
-"--- 30 clips"
-$one = Get-ChildItem $clips -Directory | Sort-Object CreationTime | Select-Object -First 1
-1..29 | % {
-  $to = "$clips\copy$_"; Copy-Item $one.FullName $to -Recurse
-  $j = (Get-Content "$to\clip.json" -Raw).Replace($one.Name, "copy$_") | ConvertFrom-Json
-  $j.id = "copy$_"; $j | ConvertTo-Json -Depth 20 | Set-Content "$to\clip.json"
+"processors: $([Environment]::ProcessorCount) " + (Get-CimInstance Win32_Processor).Name
+function Try-Mode($size, $capture, $mode) {
+  $env:REPLAYO_MF = $mode
+  Start-App (Settings $capture); Start-Sleep 24
+  Measure-It "$size | $mode"
+  Stop-App
+  $log = Get-Content "$data\logs\replayo.log"
+  $log | Select-String "Encoder trial" | Select-Object -Last 1 | % { "  $_" }
+  $log | Select-String "frames a second in the last" | Select-Object -Skip 1 | % { if ("$_" -match "([0-9.]+) of ([0-9.]+) frames.*converting ([0-9.]+) ms.*encoding ([0-9.]+) ms") { "FPS | $size | $mode | $($Matches[1]) of $($Matches[2]) | converting $($Matches[3]) | encoding $($Matches[4])" } else { "  $_" } }
 }
-Start-App $off; Start-Sleep 10
-[W]::Wheel(600, 450, -40); Start-Sleep 6
-Measure-It "library of 30 clips, scrolled through" -Detail
-Shot "library"
-Stop-App
-"--- log"
-Get-Content "$data\logs\replayo.1.log" -EA 0 | Select-Object -Last 60
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
+$1080 = '{"videoBitrateMbps":24}'
+$4k = '{"resolution":"uhd4k","videoBitrateMbps":60}'
+foreach ($mode in "", "lowlat", "threads=3", "threads=2", "threads=8", "threads=16", "lowlat", "") { Try-Mode "1080p" $1080 $mode }
+foreach ($mode in "", "lowlat", "threads=3", "threads=2", "threads=8", "threads=16", "lowlat", "") { Try-Mode "4K" $4k $mode }
+"--- without the moving picture"
+Stop-Process $noise -Force -EA 0; Start-Sleep 3
+foreach ($mode in "", "lowlat", "threads=2") { Try-Mode "1080p still" $1080 $mode; Try-Mode "4K still" $4k $mode }
 exit 0

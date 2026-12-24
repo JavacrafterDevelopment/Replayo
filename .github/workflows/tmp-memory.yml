@@ -36,5 +36,5 @@ jobs:
           Copy-Item target/release/Replayo.exe C:\r\Replayo.exe
       - name: Measure
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: pwsh -NoProfile -File tools/tools/tmp-memory.ps1
