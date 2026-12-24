@@ -20,6 +20,15 @@ public static class Drag {
   public static void Place(IntPtr h, int w, int t) { ShowWindow(h, 9); SetWindowPos(h, IntPtr.Zero, 10, 10, w, t, 0x40); SetForegroundWindow(h); Thread.Sleep(700); }
   public static void PlaceAt(IntPtr h, int x, int y, int w, int t) { ShowWindow(h, 9); SetWindowPos(h, IntPtr.Zero, x, y, w, t, 0x40); SetForegroundWindow(h); Thread.Sleep(700); }
   public static void Click(IntPtr h, int x, int y) { RECT r; GetWindowRect(h, out r); SetCursorPos(r.L + x, r.T + y); Thread.Sleep(80); mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(60); mouse_event(4,0,0,0,UIntPtr.Zero); Thread.Sleep(150); }
+  // Drags the window from beyond the right and bottom edge back into view and stays there, button held.
+  public static void Hold(IntPtr h) {
+    RECT r; GetWindowRect(h, out r); int gx = r.L + 260, gy = r.T + 14;
+    SetCursorPos(gx, gy); Thread.Sleep(150); mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(30);
+    for (int i = 0; i < 100; i++) { SetCursorPos(gx + i * 4, gy + i * 5); mouse_event(1,0,0,0,UIntPtr.Zero); Thread.Sleep(4); }
+    for (int i = 100; i > -60; i--) { SetCursorPos(gx + i * 4, gy + Math.Max(i, 0) * 5); mouse_event(1,0,0,0,UIntPtr.Zero); Thread.Sleep(2); }
+    Thread.Sleep(20);
+  }
+  public static void Release() { mouse_event(4,0,0,0,UIntPtr.Zero); Thread.Sleep(300); }
   // Drags by the title bar for `ms`, one mouse step every 4 ms, and samples how far the window is behind the pointer.
   public static string Run(IntPtr h, int ms) {
     RECT r; GetWindowRect(h, out r);
@@ -101,23 +110,15 @@ function Open($name) {
   (Get-Process Replayo | ? { $_.MainWindowTitle -eq "Replayo" } | Select-Object -First 1).MainWindowHandle
 }
 function Close-It { Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 5; Get-Process Replayo -EA 0 | Stop-Process -Force }
-foreach ($way in "none", "a", "b") {
-  $env:REPLAYO_DRAG = $way
-  $h = Open
-  [Drag]::Place($h, 1000, 640); Measure-Drag "way $way, library, on screen" $h
-  [Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "way $way, library, over the edge" $h
-  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 16
-  Measure-Drag "way $way, editor, on screen" $h
-  [Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "way $way, editor, over the edge" $h
-  if ($way -ne "none") { [Drag]::Place($h, 1000, 640); Shot "way-$way" }
-  Close-It
-}
-gh release download v0.3.3 -p Replayo-windows-x64.zip -O r033.zip; Expand-Archive r033.zip old033
-$New = "old033"
 $h = Open
-[Drag]::Place($h, 1000, 640); Measure-Drag "0.3.3, library, on screen" $h
-[Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "0.3.3, library, over the edge" $h
+[Drag]::Place($h, 1000, 640); Measure-Drag "library, on screen" $h
+[Drag]::PlaceAt($h, 1300, 10, 1000, 640); Measure-Drag "library, over the edge" $h
+[Drag]::PlaceAt($h, 1000, 300, 1000, 640); [Drag]::Hold($h); Shot "held-library"; [Drag]::Release(); Start-Sleep 1; Shot "after-library"
+[Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 232); Start-Sleep 3; Measure-Drag "settings, on screen" $h; Shot "settings"
 [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 16
-Measure-Drag "0.3.3, editor, on screen" $h
+Measure-Drag "editor, on screen" $h
+[Drag]::PlaceAt($h, 1300, 10, 1000, 640); Measure-Drag "editor, over the edge" $h
+[Drag]::PlaceAt($h, 1000, 300, 1000, 640); [Drag]::Hold($h); Shot "held-editor"; [Drag]::Release(); Start-Sleep 1; Shot "after-editor"
 Close-It
+Get-Content "$data\logs\replayo.log" | Select-Object -Last 60
 exit 0
