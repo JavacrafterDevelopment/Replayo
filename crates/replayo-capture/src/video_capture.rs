@@ -10,6 +10,8 @@ use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, Preset, Profile, R
 use replayo_core::filmstrip::fit_dims;
 use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
 
+use crate::video_pipeline::VideoFormat;
+
 /// Opens a hardware encoder for `(width, height, fps, bitrate_kbps)`.
 pub type HardwareEncoderFactory = fn(u32, u32, u32, u32) -> Result<Box<dyn VideoEncoder>, String>;
 
@@ -131,8 +133,13 @@ pub trait VideoEncoder: Send {
         duration_ticks: u32,
     ) -> Result<Vec<EncodedVideoPacket>, String>;
     fn flush(&mut self, duration_ticks: u32) -> Vec<EncodedVideoPacket>;
+    /// The headers of the video. Empty until they are known, at the latest with the first packet.
     fn sps_pps(&self) -> (Vec<u8>, Vec<u8>);
     fn backend_name(&self) -> &'static str;
+    /// How many pictures it works on at the same time, if that can be chosen.
+    fn pictures_at_once(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Scales and converts BGRA to YUV420 (BT.709, limited range). Keeps its lookup table and rows
@@ -400,12 +407,11 @@ fn parse_avcc_sps_pps(avcc: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Creates the best available H.264 encoder for the host platform. `hardware` is tried first.
+/// Windows' own works on `at_once` pictures at the same time.
 pub fn create_h264_encoder(
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_kbps: u32,
+    VideoFormat { width, height, fps, bitrate_kbps }: VideoFormat,
     hardware: Option<HardwareEncoderFactory>,
+    at_once: u32,
 ) -> Result<Box<dyn VideoEncoder>, String> {
     if let Some(open) = hardware {
         match open(width, height, fps, bitrate_kbps) {
@@ -417,7 +423,7 @@ pub fn create_h264_encoder(
     {
         static MF_FAILED: AtomicBool = AtomicBool::new(false);
         if !MF_FAILED.load(Ordering::Relaxed) {
-            match win::MfH264Encoder::new(width, height, fps, bitrate_kbps) {
+            match win::MfH264Encoder::new(width, height, fps, bitrate_kbps, at_once) {
                 Ok(enc) => return Ok(Box::new(enc)),
                 Err(err) => {
                     log::warn!("Media Foundation H264 unavailable ({err}); falling back to craft-h264");
@@ -427,7 +433,7 @@ pub fn create_h264_encoder(
         }
     }
     #[cfg(not(windows))]
-    let _ = (&AtomicBool::new(false), Ordering::Relaxed);
+    let _ = (&AtomicBool::new(false), Ordering::Relaxed, at_once);
 
     let enc = CraftH264Encoder::new(width, height, fps, bitrate_kbps)?;
     Ok(Box::new(enc))
@@ -520,9 +526,10 @@ mod win {
         SelectObject,
     };
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads,
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
         MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
@@ -1035,6 +1042,7 @@ mod win {
         height: u32,
         sps: Vec<u8>,
         pps: Vec<u8>,
+        at_once: u32,
         out_buf_size: u32,
         provides_samples: bool,
         _com_mf: ComMfScope,
@@ -1060,7 +1068,13 @@ mod win {
     }
 
     impl MfH264Encoder {
-        pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        pub fn new(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+            at_once: u32,
+        ) -> Result<Self, String> {
             let com_mf = ComMfScope::enter()?;
 
             let out_info = MFT_REGISTER_TYPE_INFO {
@@ -1104,14 +1118,16 @@ mod win {
                     let name = encoder_name(&act);
                     // SAFETY: Activating enumerated `IMFActivate`.
                     match unsafe { act.ActivateObject::<IMFTransform>() } {
-                        Ok(mft) => match configure_mft_types(&mft, width, height, fps, bitrate_kbps)
-                        {
-                            Ok(()) => {
-                                log::info!("Windows' encoder: {name}");
-                                transform_opt = Some(mft);
+                        Ok(mft) => {
+                            work_on_at_once(&mft, at_once);
+                            match configure_mft_types(&mft, width, height, fps, bitrate_kbps) {
+                                Ok(()) => {
+                                    log::info!("Windows' encoder: {name}, {at_once} pictures at once");
+                                    transform_opt = Some(mft);
+                                }
+                                Err(err) => last_err = format!("{name}: {err}"),
                             }
-                            Err(err) => last_err = format!("{name}: {err}"),
-                        },
+                        }
                         Err(err) => last_err = format!("ActivateObject {name}: {err}"),
                     }
                 }
@@ -1132,13 +1148,15 @@ mod win {
             unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
                 .map_err(|e| format!("MFT_MESSAGE_NOTIFY_START_OF_STREAM: {e}"))?;
 
+            let (sps, pps) = headers(&transform).unwrap_or_default();
             Ok(Self {
                 transform,
                 last_pts: i64::MIN,
                 width,
                 height,
-                sps: Vec::new(),
-                pps: Vec::new(),
+                sps,
+                pps,
+                at_once,
                 out_buf_size,
                 provides_samples,
                 _com_mf: com_mf,
@@ -1323,6 +1341,43 @@ mod win {
         fn backend_name(&self) -> &'static str {
             "mf-h264"
         }
+
+        fn pictures_at_once(&self) -> Option<u32> {
+            Some(self.at_once)
+        }
+    }
+
+    /// By itself, the encoder works on a picture for each thread of the processor. At 4K each takes
+    /// 80 MB, 1.3 GB in all with 16 threads. On one picture at a time it uses all threads too, with
+    /// slightly better quality, but is up to a third slower.
+    fn work_on_at_once(transform: &IMFTransform, pictures: u32) {
+        let Ok(codec) = transform.cast::<ICodecAPI>() else {
+            return;
+        };
+        // SAFETY: `codec` is a valid interface and the arguments outlive the calls.
+        let result = unsafe {
+            if pictures > 1 {
+                codec.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(pictures))
+            } else {
+                codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))
+            }
+        };
+        if let Err(err) = result {
+            log::warn!("H264 encoder did not accept working on {pictures} pictures at once: {err}");
+        }
+    }
+
+    /// The headers of the video, which the encoder knows once its size is set.
+    fn headers(transform: &IMFTransform) -> Option<(Vec<u8>, Vec<u8>)> {
+        // SAFETY: Reading an attribute of a valid interface into a buffer of its size.
+        let annexb = unsafe {
+            let kind = transform.GetOutputCurrentType(0).ok()?;
+            let mut data = vec![0; kind.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()? as usize];
+            kind.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut data, None).ok()?;
+            data
+        };
+        let (_, sps, pps) = annexb_to_avcc(&annexb);
+        Some((sps.into_iter().next()?, pps.into_iter().next()?))
     }
 
     fn configure_mft_types(
@@ -1339,8 +1394,6 @@ mod win {
         // left to choose its own (possibly very long) group would keep old video in memory.
         // No B-pictures either: they arrive out of order, and showing them as they arrive makes motion
         // jump back and forth.
-        // And one picture at a time, with all threads. By itself, the encoder works on one for each
-        // thread, which took 280 MB more at 4K with four threads and was not faster or better.
         if let Ok(codec) = transform.cast::<ICodecAPI>() {
             // SAFETY: `codec` is a valid interface and both arguments outlive the call.
             if let Err(err) = unsafe {
@@ -1353,20 +1406,6 @@ mod win {
                 codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32))
             } {
                 log::warn!("H264 encoder did not accept a B-picture count: {err}");
-            }
-            for part in std::env::var("REPLAYO_MF").unwrap_or_default().split(',') {
-                use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncNumWorkerThreads;
-                let (key, value) = part.split_once('=').unwrap_or((part, "1"));
-                let n: u32 = value.parse().unwrap_or(1);
-                // SAFETY: As above.
-                let result = unsafe {
-                    match key {
-                        "lowlat" => codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)),
-                        "threads" => codec.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(n)),
-                        _ => Ok(()),
-                    }
-                };
-                log::info!("Encoder trial {key} {n}: {result:?}");
             }
         }
 
@@ -1436,25 +1475,56 @@ mod win {
 mod tests {
     use super::{BgraScaler, BgraView, CraftH264Encoder, VideoEncoder, YuvPlanes};
 
+    /// Also when it is replaced on the way by one that works on more pictures at once.
     #[cfg(windows)]
     #[test]
     fn media_foundation_encoder_emits_a_keyframe_every_second() {
         let (w, h, fps) = (640u32, 360u32, 30u32);
-        let Ok(mut enc) = super::win::MfH264Encoder::new(w, h, fps, 4_000) else {
+        let open = |at_once| super::win::MfH264Encoder::new(w, h, fps, 4_000, at_once);
+        let Ok(first) = open(1) else {
             eprintln!("Media Foundation H264 is not available here; nothing to check");
             return;
         };
+        let headers = first.sps_pps();
+        assert!(!headers.0.is_empty() && !headers.1.is_empty(), "known before the first picture");
         let mut packets = Vec::new();
-        for i in 0..fps * 5 {
-            let mut yuv = super::blank_yuv(w, h);
-            yuv.y.fill((i % 200) as u8 + 20);
-            packets.extend(enc.encode_yuv(&yuv, i64::from(i) * 3_000, 3_000).expect("encode"));
+        let mut decoder = craft_video::h264::decode::Decoder::with_threads(2);
+        let mut stream = [&[0, 0, 0, 1][..], &headers.0, &[0, 0, 0, 1], &headers.1].concat();
+        for (part, mut enc) in [first, open(4).unwrap(), open(8).unwrap()].into_iter().enumerate() {
+            assert_eq!(enc.sps_pps(), headers, "the video goes on with the same headers");
+            let mut made = Vec::new();
+            for i in 0..fps * 3 {
+                let mut yuv = super::blank_yuv(w, h);
+                yuv.y.fill((i % 200) as u8 + 20 + part as u8 * 60);
+                made.extend(enc.encode_yuv(&yuv, i64::from(i) * 3_000, 3_000).expect("encode"));
+            }
+            made.extend(enc.flush(3_000));
+            assert_eq!(made.len(), (fps * 3) as usize);
+            assert!(made[0].keyframe);
+            assert!(made.is_sorted_by_key(|p| p.pts_ticks), "pictures come out in the order shown");
+            assert_eq!(enc.sps_pps(), headers);
+            packets.extend(made);
         }
-        packets.extend(enc.flush(3_000));
         let keyframes = packets.iter().filter(|p| p.keyframe).count();
-        assert!(keyframes >= 4, "{keyframes} keyframes in {} packets", packets.len());
-        assert_eq!(packets.len(), (fps * 5) as usize);
-        assert!(packets.is_sorted_by_key(|p| p.pts_ticks), "pictures come out in the order shown");
+        assert!(keyframes >= 7, "{keyframes} keyframes in {} packets", packets.len());
+
+        let mut shown = Vec::new();
+        for (n, packet) in packets.iter().enumerate() {
+            let mut rest = &packet.avcc_data[..];
+            while let Some((len, after)) = rest.split_first_chunk::<4>() {
+                let (nal, later) = after.split_at(u32::from_be_bytes(*len) as usize);
+                stream.extend([0, 0, 0, 1]);
+                stream.extend(nal);
+                rest = later;
+            }
+            shown.extend(decoder.decode(&std::mem::take(&mut stream), n as i64).unwrap());
+        }
+        assert!(shown.len() > 260, "{} pictures", shown.len());
+        for picture in &shown {
+            let (part, i) = (picture.pts / 90, picture.pts % 90);
+            let drawn = i64::from(picture.y[(h / 2) as usize * picture.y_stride + (w / 2) as usize]);
+            assert!((drawn - (i + 20 + part * 60)).abs() < 6, "{drawn} in picture {i} of part {part}");
+        }
     }
 
     fn view(data: &[u8], width: u32, height: u32) -> BgraView<'_> {

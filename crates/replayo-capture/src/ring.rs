@@ -158,7 +158,12 @@ impl ReplayRingBuffer {
         self.stills.clear();
     }
 
+    /// Sets the headers of the video that comes next. Video with other ones is forgotten.
     pub fn set_sps_pps(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
+        let differ = |old: &[u8], new: &[u8]| !old.is_empty() && !new.is_empty() && old != new;
+        if differ(&self.sps, &sps) || differ(&self.pps, &pps) {
+            self.clear_video();
+        }
         if !sps.is_empty() {
             self.sps = sps;
         }
