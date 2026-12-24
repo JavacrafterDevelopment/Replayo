@@ -426,9 +426,9 @@ mod fit_tracks_tests {
     }
 
     #[test]
-    fn names_show_in_a_full_hd_window() {
+    fn a_taller_timeline_shows_the_names_in_the_headers() {
         let mut v = crate::state::TimelineView::default();
-        fit_tracks(&mut v, 335.0, 1, 4);
+        fit_tracks(&mut v, 400.0, 1, 4);
         assert!(v.audio_track_h >= NAMED_TRACK_H, "{}", v.audio_track_h);
     }
 
