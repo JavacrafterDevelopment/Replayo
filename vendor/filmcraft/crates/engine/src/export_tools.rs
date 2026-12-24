@@ -1065,6 +1065,12 @@ fn output_occupied(s: &Session, path: &str, format: filmcraft_export::Format) ->
     })
 }
 
+/// `path`, or the first free `_N` of it when an export there would replace a file. For a folder that
+/// collects the exports of many projects, where equal names are unrelated videos.
+pub fn unused_output_path(s: &Session, path: &str, format: filmcraft_export::Format) -> String {
+    if output_occupied(s, path, format) { free_queue_path(path, |c| !output_occupied(s, c, format)) } else { path.to_string() }
+}
+
 /// `path` with the first `_N` (from 2) that is `free`.
 fn free_queue_path(path: &str, free: impl Fn(&str) -> bool) -> String {
     let (stem, ext) = match path.rsplit_once('.') {

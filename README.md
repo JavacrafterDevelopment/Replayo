@@ -8,12 +8,14 @@ A Windows-first Rust game clipping and multi-track recording studio inspired by 
 - **Dashboard Hover-to-Scrub Preview**: Move your cursor left-to-right across any clip tile on the Clips & Library dashboard to smoothly scrub through frames before opening it.
 - **Instant Replay + Plain Session Recording**: Rolling replay buffer defaulting to **30 seconds** (`F8`), plus full-session unlimited recording (`F9`) and instant microphone mute (`F10`).
 - **Separated Audio Tracks + Bundled FilmCraft**:
-  - `V1` — Game Video (DXGI Desktop Duplication / GDI fallback, Media Foundation H.264 / `craft-video`)
-  - `A1` — Isolated Game Audio (`WASAPI` process loopback include)
-  - `A2` — Isolated Discord / Voice Chat (`Discord.exe` process tree loopback)
-  - `A3` — Other System Audio (Game & Discord excluded)
-  - `A4` — Dedicated Microphone input
+  - `V1 - Game Video`: the recorded picture
+  - `A1 - Game Audio`: only the game
+  - `A2 - Voice Chat`: only Discord or another voice app
+  - `A3 - Other Sounds`: everything else playing on the PC, such as music or a browser
+  - `A4 - Mic Input`: your microphone
+  - Numbers follow the tracks in the clip: without voice chat, for example, the microphone is `A3 - Mic Input`.
   - Opening any clip in Replayo's embedded FilmCraft tab loads all tracks directly onto a cohesive timeline for editing, mixing, and export inside the same window.
+  - Exports are saved to `Videos\Replayo` unless you pick another folder. An export never replaces an earlier one there: a second one with the same name gets `_2`.
 - **Portable & MSI Installer + Instant Self-Update**:
   - Portable zip (`Replayo-windows-x64.zip` with `launcher-manifest.json` + SHA-256 verification) compatible with **Javacrafter Launcher** and Replayo's startup updater (`updates` branch `update.json`).
   - Versioned Windows x64 MSI installer (`Replayo-<version>-x64.msi`) via WiX Toolset v5:

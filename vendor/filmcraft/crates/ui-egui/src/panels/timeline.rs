@@ -214,6 +214,40 @@ fn refit_after_first_clip(v: &mut crate::state::TimelineView, empty: bool) {
     }
 }
 
+/// The Timeline's toolbar, ruler and scroll bar, and the Mix row: what its height holds besides the tracks.
+const AROUND_TRACKS: f32 = 82.0;
+const MIX_ROW: f32 = 28.0;
+/// The least height at which an audio track's header shows the track's name under its switches.
+const NAMED_TRACK_H: f32 = 48.0;
+
+/// Sizes the tracks of a sequence first shown in Replayo so that all of them are in view in a Timeline `height` high: a
+/// clip has one video track and up to four audio tracks, of which the default sizes hide the last ones.
+fn fit_tracks(v: &mut crate::state::TimelineView, height: f32, video: usize, audio: usize) {
+    use super::keyboard::MIN_TRACK_H;
+    if video == 0 || audio == 0 {
+        return;
+    }
+    let (video, audio) = (video as f32, audio as f32);
+    let shared = height - AROUND_TRACKS;
+    let room = shared - MIX_ROW;
+    if room < (video + audio) * MIN_TRACK_H {
+        return;
+    }
+    let default = crate::state::TimelineView::default();
+    // The audio names come first: a video track says its name on its clip at any height.
+    let least_video = 32.0;
+    let audio_h = if room >= audio * NAMED_TRACK_H + video * least_video {
+        ((room - video * default.video_track_h) / audio).clamp(NAMED_TRACK_H, default.audio_track_h)
+    } else {
+        room / (video + audio)
+    };
+    v.audio_track_h = audio_h.floor();
+    v.video_track_h = ((room - audio * v.audio_track_h) / video).floor().min(default.video_track_h);
+    // The panes share what the tracks leave, so a tall Timeline keeps space above the video track for new ones.
+    let spare = room - video * v.video_track_h - audio * v.audio_track_h;
+    v.split = ((video * v.video_track_h + spare / 2.0) / shared).clamp(0.05, 0.95);
+}
+
 /// The work area bar's tooltip: its start, end and duration in the sequence's time display, as production's said.
 fn work_area_tip(seq: &Sequence) -> String {
     let Some(area) = seq.work_area else { return tl!("Work Area Bar").into() };
@@ -268,6 +302,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let wheel_input = ctx.plugin_or_default::<HeaderWheel>();
     wheel_input.lock().apply(app, &ctx, seq_id);
     refit_after_first_clip(&mut app.ui.timeline, seq.duration().seconds() <= 0.0);
+    if app.embedded && app.ui.timeline.fit_requested && seq.caption_tracks.is_empty() {
+        fit_tracks(&mut app.ui.timeline, rect.height(), seq.video_tracks.len(), seq.audio_tracks.len());
+    }
     let tip = app.tl.preview.tip();
     let palette = label_palette(app);
     let render_bar = render_bar(app, seq_id);
@@ -371,4 +408,34 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         super::time_display::menu(app, ui, &time, "timeline.timecode");
     }
     menus::show(app, ui, &response);
+}
+
+#[cfg(test)]
+mod fit_tracks_tests {
+    use super::*;
+
+    #[test]
+    fn every_track_of_a_clip_fits() {
+        for height in [240.0, 300.0, 335.0, 420.0, 800.0] {
+            let mut v = crate::state::TimelineView::default();
+            fit_tracks(&mut v, height, 1, 4);
+            let shared = height - AROUND_TRACKS;
+            assert!(v.video_track_h <= shared * v.split + 0.5, "video at {height}: {} of {}", v.video_track_h, shared * v.split);
+            assert!(4.0 * v.audio_track_h + MIX_ROW <= shared * (1.0 - v.split) + 0.5, "audio at {height}: {}", v.audio_track_h);
+        }
+    }
+
+    #[test]
+    fn names_show_in_a_full_hd_window() {
+        let mut v = crate::state::TimelineView::default();
+        fit_tracks(&mut v, 335.0, 1, 4);
+        assert!(v.audio_track_h >= NAMED_TRACK_H, "{}", v.audio_track_h);
+    }
+
+    #[test]
+    fn a_timeline_too_small_for_the_tracks_keeps_its_view() {
+        let mut v = crate::state::TimelineView::default();
+        fit_tracks(&mut v, 150.0, 1, 4);
+        assert_eq!((v.split, v.audio_track_h), (0.5, 56.0));
+    }
 }

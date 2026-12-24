@@ -1773,6 +1773,18 @@ fn default_output_folder_persists_and_explicit_export_paths_take_precedence() {
 }
 
 #[test]
+fn unused_output_path_never_names_an_existing_file() {
+    let s = Session::default();
+    let dir = Scratch::new("unused-output-path");
+    let unused = |name: &str| crate::export_tools::unused_output_path(&s, &dir.path(name), filmcraft_export::Format::Wav);
+    assert_eq!(unused("clip.wav"), dir.path("clip.wav"));
+    std::fs::write(dir.path("clip.wav"), b"first").unwrap();
+    assert_eq!(unused("clip.wav"), dir.path("clip_2.wav"));
+    std::fs::write(dir.path("clip_2.wav"), b"second").unwrap();
+    assert_eq!(unused("clip.wav"), dir.path("clip_3.wav"));
+}
+
+#[test]
 fn relative_default_output_folder_is_ignored() {
     let mut s = Session { path: Some("/projects/show/edit.fcproj".into()), ..Default::default() };
     for value in ["renders", "./renders", "~renders"] {

@@ -28,7 +28,7 @@ impl AudioStemKind {
     pub fn display_name(self) -> &'static str {
         match self {
             AudioStemKind::Game => "Game Audio",
-            AudioStemKind::Discord => "Discord",
+            AudioStemKind::Discord => "Voice Chat",
             AudioStemKind::Other => "Other Sounds",
             AudioStemKind::Microphone => "Mic Input",
         }

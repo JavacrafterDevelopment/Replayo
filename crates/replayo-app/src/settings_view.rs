@@ -446,7 +446,7 @@ fn show_audio_rules_card(
             if ui
                 .checkbox(
                     &mut settings.audio.separate_discord_audio,
-                    "A2 - Discord",
+                    "A2 - Voice Chat",
                 )
                 .changed()
             {
