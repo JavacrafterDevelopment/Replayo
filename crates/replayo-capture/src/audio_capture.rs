@@ -1,14 +1,15 @@
 //! Cross-platform audio device enumeration, microphone capture, and Windows WASAPI
 //! process-isolated multi-track audio capture (Game / Discord / Other / Microphone).
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use replayo_core::wav::{SAMPLE_RATE, resample_stereo_linear};
+use replayo_core::wav::SAMPLE_RATE;
+
+use crate::audio_timeline::{AudioChunk, StemClock, StreamResampler, clock_frames};
 
 /// Live normalized RMS/peak audio levels (`0.0..=1.0`) for all 4 stems.
 #[derive(Debug, Default)]
@@ -49,12 +50,15 @@ impl AudioMeters {
     }
 }
 
-/// Callback receiving resampled `48_000 Hz` interleaved stereo `f32` audio for stem index `0..=3`.
-pub type AudioSampleSink = Arc<dyn Fn(usize, &[f32]) + Send + Sync>;
+/// Callback receiving captured sound for stem index `0..=3`. It is called on the threads that empty
+/// the audio devices, so it must return at once: sound arriving meanwhile can be lost.
+pub type AudioSampleSink = Arc<dyn Fn(AudioChunk) + Send + Sync>;
 
 /// Static runtime routing handles shared with the audio worker threads.
 #[derive(Clone)]
 pub struct AudioRuntimeContext {
+    /// Start of the capture clock that sound and video are placed on.
+    pub clock_start: Instant,
     pub sample_sink: AudioSampleSink,
     pub meters: Arc<AudioMeters>,
     pub mic_muted: Arc<AtomicBool>,
@@ -70,7 +74,6 @@ pub struct AudioCaptureTarget {
     pub capture_other: bool,
     pub capture_mic: bool,
     pub mic_device: Option<String>,
-    pub exclude_discord_from_other: bool,
     pub runtime: AudioRuntimeContext,
 }
 
@@ -201,39 +204,39 @@ fn pick_input_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfi
     ranges.next().map(|range| range.with_max_sample_rate())
 }
 
-fn interleaved_to_stereo_48k(raw: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
-    if raw.is_empty() || channels == 0 {
-        return Vec::new();
-    }
-    let frames = raw.len() / channels;
-    let mut stereo = Vec::with_capacity(frames * 2);
-    for f in 0..frames {
-        let base = f * channels;
-        let left = raw[base];
-        let right = if channels >= 2 { raw[base + 1] } else { left };
-        stereo.push(left);
-        stereo.push(right);
-    }
-    if src_rate == SAMPLE_RATE {
-        stereo
-    } else {
-        resample_stereo_linear(&stereo, src_rate, SAMPLE_RATE)
-    }
+/// Turns the microphone's packets into the microphone stem.
+struct MicStem {
+    channels: usize,
+    resampler: StreamResampler,
+    clock: StemClock,
+    runtime: AudioRuntimeContext,
 }
 
-fn push_mic_chunk(raw_f32: &[f32], channels: usize, src_rate: u32, runtime: &AudioRuntimeContext) {
-    let stereo = if runtime.mic_muted.load(Ordering::Relaxed) {
-        let frames = (raw_f32.len() / channels.max(1)) * (SAMPLE_RATE as usize)
-            / (src_rate.max(1) as usize);
-        runtime.meters.clear_peak(3);
-        vec![0.0_f32; frames.max(1) * 2]
-    } else {
-        let resampled = interleaved_to_stereo_48k(raw_f32, channels, src_rate);
-        runtime.meters.set_peak(3, &resampled);
-        resampled
-    };
-    if !stereo.is_empty() {
-        (runtime.sample_sink)(3, &stereo);
+impl MicStem {
+    fn push(&mut self, raw: impl ExactSizeIterator<Item = f32>) {
+        let now = clock_frames(self.runtime.clock_start);
+        let muted = self.runtime.mic_muted.load(Ordering::Relaxed);
+        let channels = self.channels.max(1);
+        let mut stereo = Vec::with_capacity(raw.len() / channels * 2);
+        for (i, s) in raw.enumerate() {
+            let s = if muted || !s.is_finite() { 0.0 } else { s };
+            match i % channels {
+                0 if channels == 1 => stereo.extend([s, s]),
+                0 => stereo.push(s),
+                1 => stereo.push(s),
+                _ => {}
+            }
+        }
+        let stereo = self.resampler.process(stereo);
+        if stereo.is_empty() {
+            return;
+        }
+        if muted {
+            self.runtime.meters.clear_peak(3);
+        } else {
+            self.runtime.meters.set_peak(3, &stereo);
+        }
+        (self.runtime.sample_sink)(self.clock.place(3, now, stereo));
     }
 }
 
@@ -268,42 +271,42 @@ fn run_mic_capture_inner(
     let channels = cfg.channels as usize;
     let src_rate = cfg.sample_rate;
     let err_fn = |err| log::warn!("microphone stream error: {err}");
+    let stem = Arc::new(Mutex::new(MicStem {
+        channels,
+        resampler: StreamResampler::new(src_rate, SAMPLE_RATE),
+        clock: StemClock::default(),
+        runtime: runtime.clone(),
+    }));
+    let lock = |stem: &Mutex<MicStem>, raw: &mut dyn FnMut(&mut MicStem)| {
+        raw(&mut stem.lock().unwrap_or_else(PoisonError::into_inner));
+    };
 
     let stream = match format {
         cpal::SampleFormat::F32 => {
-            let rt = runtime.clone();
             device.build_input_stream(
                 cfg,
-                move |data: &[f32], _| push_mic_chunk(data, channels, src_rate, &rt),
+                move |data: &[f32], _| lock(&stem, &mut |s| s.push(data.iter().copied())),
                 err_fn,
                 None,
             )
         }
         cpal::SampleFormat::I16 => {
-            let rt = runtime.clone();
             device.build_input_stream(
                 cfg,
                 move |data: &[i16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|&s| f32::from(s) / f32::from(i16::MAX))
-                        .collect();
-                    push_mic_chunk(&converted, channels, src_rate, &rt);
+                    lock(&stem, &mut |s| s.push(data.iter().map(|&x| f32::from(x) / 32_768.0)));
                 },
                 err_fn,
                 None,
             )
         }
         _ => {
-            let rt = runtime.clone();
             device.build_input_stream(
                 cfg,
                 move |data: &[u16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (f32::from(s) - 32_768.0) / 32_768.0)
-                        .collect();
-                    push_mic_chunk(&converted, channels, src_rate, &rt);
+                    lock(&stem, &mut |s| {
+                        s.push(data.iter().map(|&x| (f32::from(x) - 32_768.0) / 32_768.0));
+                    });
                 },
                 err_fn,
                 None,
@@ -329,159 +332,6 @@ fn run_mic_capture_inner(
     drop(stream);
 }
 
-/// Time-aligned echo canceller that removes captured Discord voice audio from the
-/// `Other` (`EXCLUDE game_pid`) system loopback stream without introducing echo artifacts.
-#[derive(Debug)]
-pub struct DiscordEchoCanceller {
-    /// Rolling `48_000 Hz` interleaved stereo samples from Discord (`<= 12_000` frames).
-    history: VecDeque<f32>,
-    max_floats: usize,
-    last_discord_peak: f32,
-}
-
-impl Default for DiscordEchoCanceller {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DiscordEchoCanceller {
-    pub fn new() -> Self {
-        Self {
-            history: VecDeque::with_capacity(24_000),
-            max_floats: 24_000, // 250 ms at 48kHz stereo
-            last_discord_peak: 0.0,
-        }
-    }
-
-    pub fn push_discord(&mut self, stereo: &[f32]) {
-        let mut peak = 0.0_f32;
-        for &s in stereo {
-            let a = s.abs();
-            if a > peak {
-                peak = a;
-            }
-            self.history.push_back(s);
-        }
-        while self.history.len() > self.max_floats {
-            let _ = self.history.pop_front();
-        }
-        self.last_discord_peak = peak.max(self.last_discord_peak * 0.75);
-    }
-
-    pub fn subtract_from_other(&self, other: &mut [f32]) {
-        if other.len() < 8 || self.last_discord_peak < 0.002 || self.history.len() < other.len() {
-            return;
-        }
-        let hist = self.history.make_contiguous_view();
-        if hist.len() < other.len() {
-            return;
-        }
-        let Some((best_start, alpha)) = find_aligned_gain(&hist, other) else {
-            return;
-        };
-        apply_verified_subtraction(other, &hist[best_start..best_start + other.len()], alpha);
-    }
-}
-
-trait DequeSliceView {
-    fn make_contiguous_view(&self) -> Vec<f32>;
-}
-
-impl DequeSliceView for VecDeque<f32> {
-    fn make_contiguous_view(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.len());
-        let (a, b) = self.as_slices();
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        out
-    }
-}
-
-fn find_aligned_gain(hist: &[f32], other: &[f32]) -> Option<(usize, f32)> {
-    let n = other.len();
-    let max_lag_floats = hist.len().saturating_sub(n);
-    let max_lag_frames = max_lag_floats / 2;
-
-    let other_energy: f64 = other.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    if other_energy < 1e-6 {
-        return None;
-    }
-
-    let mut best_frame = 0usize;
-    let mut best_corr = 0.0_f64;
-    let mut best_alpha = 0.0_f64;
-
-    // Coarse search (step 4 frames) from newest tail backward up to 120ms.
-    let search_frames = max_lag_frames.min(5_760);
-    let base_frame = max_lag_frames - search_frames;
-    for f_off in (0..=search_frames).step_by(4) {
-        let start = (base_frame + f_off) * 2;
-        evaluate_offset(hist, other, other_energy, start, &mut best_corr, &mut best_alpha, &mut best_frame, base_frame + f_off);
-    }
-
-    // Fine refinement ±4 frames around coarse peak.
-    let coarse_center = best_frame;
-    let refine_lo = coarse_center.saturating_sub(4);
-    let refine_hi = (coarse_center + 4).min(max_lag_frames);
-    for frame_idx in refine_lo..=refine_hi {
-        let start = frame_idx * 2;
-        evaluate_offset(hist, other, other_energy, start, &mut best_corr, &mut best_alpha, &mut best_frame, frame_idx);
-    }
-
-    if best_corr > 0.25 && (0.35..=1.25).contains(&best_alpha) {
-        Some((best_frame * 2, best_alpha.clamp(0.4, 1.1) as f32))
-    } else {
-        None
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_offset(
-    hist: &[f32],
-    other: &[f32],
-    other_energy: f64,
-    start: usize,
-    best_corr: &mut f64,
-    best_alpha: &mut f64,
-    best_frame: &mut usize,
-    frame_idx: usize,
-) {
-    let cand = &hist[start..start + other.len()];
-    let mut dot = 0.0_f64;
-    let mut d_energy = 0.0_f64;
-    for i in (0..other.len()).step_by(2) {
-        let o = f64::from(other[i]) + f64::from(other[i + 1]);
-        let d = f64::from(cand[i]) + f64::from(cand[i + 1]);
-        dot += o * d;
-        d_energy += d * d;
-    }
-    if d_energy < 1e-6 || dot <= 0.0 {
-        return;
-    }
-    let mono_other_energy = other_energy * 2.0;
-    let corr = dot / (mono_other_energy.sqrt() * d_energy.sqrt()).max(1e-9);
-    if corr > *best_corr {
-        *best_corr = corr;
-        *best_alpha = dot / d_energy;
-        *best_frame = frame_idx;
-    }
-}
-
-fn apply_verified_subtraction(other: &mut [f32], discord: &[f32], alpha: f32) {
-    let before_e: f64 = other.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    let mut after_e = 0.0_f64;
-    for i in 0..other.len() {
-        let r = f64::from(other[i] - alpha * discord[i]);
-        after_e += r * r;
-    }
-    if after_e < before_e * 0.96 {
-        for i in 0..other.len() {
-            other[i] = (other[i] - alpha * discord[i]).clamp(-1.0, 1.0);
-        }
-    }
-}
-
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win {
@@ -489,11 +339,11 @@ mod win {
     use std::mem::ManuallyDrop;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use replayo_core::wav::{SAMPLE_RATE, resample_stereo_linear};
+    use replayo_core::wav::SAMPLE_RATE;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -518,12 +368,18 @@ mod win {
     use windows::Win32::System::Variant::VT_BLOB;
     use windows::core::{HRESULT, IUnknown, Interface, implement};
 
-    use super::{AudioCaptureTarget, AudioRuntimeContext, DiscordEchoCanceller};
+    use super::{AudioCaptureTarget, AudioRuntimeContext};
+    use crate::audio_timeline::{StemClock, StreamResampler, clock_frames};
+    use crate::thread_priority;
+
+    /// How much sound Windows keeps for a capture thread that a busy game holds up: one second, in
+    /// 100 ns units. Whatever does not fit is lost, which is heard as a click or a skip.
+    const DEVICE_BUFFER: i64 = 10_000_000;
 
     #[derive(Clone, Copy)]
     enum StemMode {
         IncludePid { stem_idx: usize, pid: u32 },
-        OtherExclude { exclude_pid: Option<u32>, subtract_discord: bool },
+        OtherExclude { exclude_pid: Option<u32> },
         DefaultEndpointLoopback { stem_idx: usize },
     }
 
@@ -532,16 +388,12 @@ mod win {
         stop: &Arc<AtomicBool>,
         threads: &mut Vec<JoinHandle<()>>,
     ) {
-        let canceller = Arc::new(Mutex::new(DiscordEchoCanceller::new()));
-        let discord_active = target.capture_discord && target.discord_pid.is_some();
-
         if target.capture_game && let Some(pid) = target.game_pid {
             spawn_stem_thread(
                 "replayo-audio-game",
                 StemMode::IncludePid { stem_idx: 0, pid },
                 stop,
                 &target.runtime,
-                &canceller,
                 threads,
             );
         } else {
@@ -554,7 +406,6 @@ mod win {
                 StemMode::IncludePid { stem_idx: 1, pid },
                 stop,
                 &target.runtime,
-                &canceller,
                 threads,
             );
         } else {
@@ -565,11 +416,9 @@ mod win {
             let mode = match (target.game_pid, target.discord_pid) {
                 (Some(gpid), _) if target.capture_game => StemMode::OtherExclude {
                     exclude_pid: Some(gpid),
-                    subtract_discord: target.exclude_discord_from_other && discord_active,
                 },
-                (None, Some(dpid)) if target.exclude_discord_from_other => StemMode::OtherExclude {
+                (_, Some(dpid)) if target.capture_discord => StemMode::OtherExclude {
                     exclude_pid: Some(dpid),
-                    subtract_discord: false,
                 },
                 _ => StemMode::DefaultEndpointLoopback { stem_idx: 2 },
             };
@@ -578,7 +427,6 @@ mod win {
                 mode,
                 stop,
                 &target.runtime,
-                &canceller,
                 threads,
             );
         } else if target.capture_game && target.game_pid.is_none() {
@@ -592,15 +440,13 @@ mod win {
         mode: StemMode,
         stop: &Arc<AtomicBool>,
         runtime: &AudioRuntimeContext,
-        canceller: &Arc<Mutex<DiscordEchoCanceller>>,
         threads: &mut Vec<JoinHandle<()>>,
     ) {
         let stop_flag = Arc::clone(stop);
         let rt = runtime.clone();
-        let ec = Arc::clone(canceller);
         if let Ok(handle) = thread::Builder::new()
             .name(name.to_owned())
-            .spawn(move || run_wasapi_stem(mode, stop_flag, rt, ec))
+            .spawn(move || run_wasapi_stem(mode, stop_flag, rt))
         {
             threads.push(handle);
         }
@@ -779,7 +625,7 @@ mod win {
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         // SAFETY: Valid initialized `WAVEFORMATEX` for shared loopback mode.
         let init_wanted =
-            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wanted, None) };
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, DEVICE_BUFFER, 0, &wanted, None) };
         if init_wanted.is_ok() {
             // SAFETY: Free COM-allocated format struct from `GetMixFormat`.
             unsafe { CoTaskMemFree(Some(pwfx as *const c_void)) };
@@ -794,7 +640,7 @@ mod win {
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    200_000,
+                    DEVICE_BUFFER,
                     0,
                     pwfx,
                     None,
@@ -809,7 +655,7 @@ mod win {
         Ok((client, fmt.nSamplesPerSec.max(8_000), fmt.nChannels, fmt.wBitsPerSample))
     }
 
-    fn open_stem_client(mode: StemMode) -> Result<(IAudioClient, u32, usize, bool), String> {
+    fn open_stem_client(mode: StemMode) -> Result<(IAudioClient, u32, usize), String> {
         match mode {
             StemMode::IncludePid { pid, .. } => {
                 let client = activate_process_loopback(pid, true)?;
@@ -819,14 +665,14 @@ mod win {
                     client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        200_000,
+                        DEVICE_BUFFER,
                         0,
                         &fmt,
                         None,
                     )
                 }
                 .map_err(|e| format!("Initialize process loopback: {e}"))?;
-                Ok((client, fmt.nSamplesPerSec, 2, false))
+                Ok((client, fmt.nSamplesPerSec, 2))
             }
             StemMode::OtherExclude { exclude_pid: Some(pid), .. } => {
                 match activate_process_loopback(pid, false) {
@@ -837,7 +683,7 @@ mod win {
                             client.Initialize(
                                 AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                200_000,
+                                DEVICE_BUFFER,
                                 0,
                                 &fmt,
                                 None,
@@ -845,31 +691,26 @@ mod win {
                         } {
                             log::warn!("Exclude process loopback init failed ({err}); falling back to device loopback");
                             let (fb, rate, ch, _) = activate_default_render_loopback()?;
-                            return Ok((fb, rate, ch as usize, true));
+                            return Ok((fb, rate, ch as usize));
                         }
-                        Ok((client, fmt.nSamplesPerSec, 2, false))
+                        Ok((client, fmt.nSamplesPerSec, 2))
                     }
                     Err(err) => {
                         log::warn!("Exclude loopback unavailable ({err}); falling back to device loopback");
                         let (fb, rate, ch, _) = activate_default_render_loopback()?;
-                        Ok((fb, rate, ch as usize, true))
+                        Ok((fb, rate, ch as usize))
                     }
                 }
             }
             StemMode::OtherExclude { exclude_pid: None, .. }
             | StemMode::DefaultEndpointLoopback { .. } => {
                 let (fb, rate, ch, _) = activate_default_render_loopback()?;
-                Ok((fb, rate, ch as usize, false))
+                Ok((fb, rate, ch as usize))
             }
         }
     }
 
-    fn run_wasapi_stem(
-        mode: StemMode,
-        stop: Arc<AtomicBool>,
-        runtime: AudioRuntimeContext,
-        canceller: Arc<Mutex<DiscordEchoCanceller>>,
-    ) {
+    fn run_wasapi_stem(mode: StemMode, stop: Arc<AtomicBool>, runtime: AudioRuntimeContext) {
         let stem_idx = match mode {
             StemMode::IncludePid { stem_idx, .. } => stem_idx,
             StemMode::OtherExclude { .. } => 2,
@@ -877,178 +718,108 @@ mod win {
         };
         let meters = Arc::clone(&runtime.meters);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            run_wasapi_stem_inner(mode, stem_idx, stop, runtime, canceller);
+            let _com = ComScope::enter();
+            let _priority = thread_priority::audio();
+            let mut clock = StemClock::default();
+            // The device goes away when headphones are unplugged or the default device changes.
+            while !stop.load(Ordering::Relaxed) {
+                if let Err(err) = capture_stem(mode, stem_idx, &stop, &runtime, &mut clock) {
+                    log::warn!("Audio capture of track {} stopped: {err}", stem_idx + 1);
+                }
+                runtime.meters.clear_peak(stem_idx);
+                for _ in 0..20 {
+                    if !stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
         }));
         meters.clear_peak(stem_idx);
     }
 
-    fn run_wasapi_stem_inner(
+    /// Captures until asked to stop, or until the device fails.
+    fn capture_stem(
         mode: StemMode,
         stem_idx: usize,
-        stop: Arc<AtomicBool>,
-        runtime: AudioRuntimeContext,
-        canceller: Arc<Mutex<DiscordEchoCanceller>>,
-    ) {
-        let _com = ComScope::enter();
-        let subtract_discord = matches!(
-            mode,
-            StemMode::OtherExclude { subtract_discord: true, .. }
-        );
-
-        let Ok((client, src_rate, channels, is_fallback_device)) = open_stem_client(mode) else {
-            return;
-        };
+        stop: &AtomicBool,
+        runtime: &AudioRuntimeContext,
+        clock: &mut StemClock,
+    ) -> Result<(), String> {
+        let (client, src_rate, channels) = open_stem_client(mode)?;
         if channels == 0 {
-            return;
+            return Err("the device has no channels".to_owned());
         }
         // SAFETY: Valid initialized `IAudioClient`.
-        let Ok(capture) = (unsafe { client.GetService::<IAudioCaptureClient>() }) else {
-            return;
-        };
+        let capture = unsafe { client.GetService::<IAudioCaptureClient>() }
+            .map_err(|e| format!("IAudioCaptureClient: {e}"))?;
         // SAFETY: Starting valid initialized capture client.
-        if unsafe { client.Start() }.is_err() {
-            return;
-        }
+        unsafe { client.Start() }.map_err(|e| format!("Start: {e}"))?;
 
-        let _ = is_fallback_device;
-        pump_capture_loop(
-            &capture,
-            stem_idx,
-            src_rate,
-            channels,
-            subtract_discord,
-            &stop,
-            &runtime,
-            &canceller,
-        );
+        let mut resampler = StreamResampler::new(src_rate, SAMPLE_RATE);
+        let mut result = Ok(());
+        while !stop.load(Ordering::Relaxed) {
+            let mut batch = Vec::new();
+            result = drain_packets(&capture, channels, &mut batch);
+            let now = clock_frames(runtime.clock_start);
+            let stereo = resampler.process(batch);
+            if !stereo.is_empty() {
+                runtime.meters.set_peak(stem_idx, &stereo);
+                (runtime.sample_sink)(clock.place(stem_idx, now, stereo));
+            }
+            if result.is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
 
         // SAFETY: Stopping started audio client on exit.
         unsafe {
             let _ = client.Stop();
         }
+        result
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn pump_capture_loop(
+    /// Appends everything the device holds to `out` as interleaved stereo.
+    fn drain_packets(
         capture: &IAudioCaptureClient,
-        stem_idx: usize,
-        src_rate: u32,
         channels: usize,
-        subtract_discord: bool,
-        stop: &AtomicBool,
-        runtime: &AudioRuntimeContext,
-        canceller: &Mutex<DiscordEchoCanceller>,
-    ) {
-        while !stop.load(Ordering::Relaxed) {
-            let mut got_packet = false;
-            loop {
-                // SAFETY: Polling packet size on valid `IAudioCaptureClient`.
-                let Ok(packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
-                    return;
-                };
-                if packet_frames == 0 {
-                    break;
-                }
-                got_packet = true;
-                let mut data_ptr: *mut u8 = ptr::null_mut();
-                let mut num_frames = 0u32;
-                let mut flags = 0u32;
-                // SAFETY: Output pointers are valid; `data_ptr` lives until `ReleaseBuffer`.
-                if unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }.is_err() {
-                    return;
-                }
-                let frames = num_frames as usize;
-                let mut stereo = if frames == 0 {
-                    Vec::new()
-                } else if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                    let silent = vec![0.0_f32; frames * 2];
-                    if src_rate != SAMPLE_RATE {
-                        resample_stereo_linear(&silent, src_rate, SAMPLE_RATE)
-                    } else {
-                        silent
-                    }
-                } else {
-                    let mut st = Vec::with_capacity(frames * 2);
-                    let f32_ptr = data_ptr as *const f32;
-                    for f in 0..frames {
-                        let base = f * channels;
-                        // SAFETY: `GetBuffer` guarantees `frames * channels` `f32` samples at
-                        // `data_ptr` while locked; `read_unaligned` handles arbitrary alignment.
-                        let l = unsafe { ptr::read_unaligned(f32_ptr.add(base)) };
-                        let r = if channels >= 2 {
-                            // SAFETY: `channels >= 2` guarantees `base + 1` is in-bounds.
-                            unsafe { ptr::read_unaligned(f32_ptr.add(base + 1)) }
-                        } else {
-                            l
-                        };
-                        st.push(if l.is_finite() { l } else { 0.0 });
-                        st.push(if r.is_finite() { r } else { 0.0 });
-                    }
-                    if src_rate != SAMPLE_RATE {
-                        resample_stereo_linear(&st, src_rate, SAMPLE_RATE)
-                    } else {
-                        st
-                    }
-                };
-                // SAFETY: Must match successful `GetBuffer` call with exact frame count read.
-                let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-
-                if stem_idx == 1 {
-                    if let Ok(mut ec) = canceller.lock() {
-                        ec.push_discord(&stereo);
-                    }
-                } else if stem_idx == 2 && subtract_discord && let Ok(ec) = canceller.lock() {
-                    ec.subtract_from_other(&mut stereo);
-                }
-
-                if !stereo.is_empty() {
-                    runtime.meters.set_peak(stem_idx, &stereo);
-                    (runtime.sample_sink)(stem_idx, &stereo);
+        out: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        loop {
+            // SAFETY: Polling packet size on valid `IAudioCaptureClient`.
+            let waiting = unsafe { capture.GetNextPacketSize() }
+                .map_err(|e| format!("GetNextPacketSize: {e}"))?;
+            if waiting == 0 {
+                return Ok(());
+            }
+            let mut data_ptr: *mut u8 = ptr::null_mut();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            // SAFETY: Output pointers are valid; `data_ptr` lives until `ReleaseBuffer`.
+            unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }
+                .map_err(|e| format!("GetBuffer: {e}"))?;
+            let frames = num_frames as usize;
+            if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
+                out.resize(out.len() + frames * 2, 0.0);
+            } else {
+                let f32_ptr = data_ptr as *const f32;
+                let right = usize::from(channels >= 2);
+                for base in (0..frames).map(|f| f * channels) {
+                    // SAFETY: `GetBuffer` guarantees `frames * channels` `f32` samples at `data_ptr`
+                    // while locked, `right` is 0 for one channel, and `read_unaligned` handles
+                    // arbitrary alignment.
+                    let (l, r) = unsafe {
+                        (
+                            ptr::read_unaligned(f32_ptr.add(base)),
+                            ptr::read_unaligned(f32_ptr.add(base + right)),
+                        )
+                    };
+                    out.push(if l.is_finite() { l } else { 0.0 });
+                    out.push(if r.is_finite() { r } else { 0.0 });
                 }
             }
-
-            if !got_packet {
-                thread::sleep(Duration::from_millis(8));
-            }
+            // SAFETY: Must match successful `GetBuffer` call with exact frame count read.
+            let _ = unsafe { capture.ReleaseBuffer(num_frames) };
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DiscordEchoCanceller;
-
-    #[test]
-    fn discord_echo_canceller_removes_aligned_discord_bleed() {
-        let mut ec = DiscordEchoCanceller::new();
-        let n = 480usize;
-        let mut discord_pkt = Vec::with_capacity(n * 2);
-        let mut other_mix = Vec::with_capacity(n * 2);
-        let mut clean_music = Vec::with_capacity(n * 2);
-
-        for i in 0..n {
-            let d = (i as f32 * 0.13).sin() * 0.4;
-            let m = (i as f32 * 0.047).sin() * 0.25;
-            discord_pkt.push(d);
-            discord_pkt.push(d * 0.9);
-            clean_music.push(m);
-            clean_music.push(m * 0.8);
-            other_mix.push(m + d);
-            other_mix.push(m * 0.8 + d * 0.9);
-        }
-
-        // Push extra padding + Discord packet with slight delay offset.
-        ec.push_discord(&discord_pkt);
-        ec.push_discord(&vec![0.0_f32; 40]);
-
-        ec.subtract_from_other(&mut other_mix);
-
-        let err: f32 = other_mix
-            .iter()
-            .zip(clean_music.iter())
-            .map(|(a, b)| (a - b).abs())
-            .sum::<f32>()
-            / (other_mix.len() as f32);
-        assert!(err < 0.03, "expected clean residual music, avg err={err}");
     }
 }

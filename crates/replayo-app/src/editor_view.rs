@@ -3,7 +3,7 @@
 use egui::{Button, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use filmcraft_ui_egui::FilmcraftApp;
 use replayo_core::bundle::open_clip_in_filmcraft_session;
-use replayo_core::library::{AudioStemKind, ClipEntry};
+use replayo_core::library::{AudioStemKind, ClipEntry, VIDEO_TRACK_NAME};
 
 use crate::theme::{palette, pill_badge};
 
@@ -68,18 +68,15 @@ pub fn show_editor_view(
                             .color(pal.text_primary),
                     );
                     ui.add_space(6.0);
-                    pill_badge(ui, "V1 GAME", pal.accent_violet);
-                    for stem in &clip.stems {
-                        if stem.kind == AudioStemKind::Discord && !stem.has_audio {
-                            continue;
-                        }
+                    pill_badge(ui, VIDEO_TRACK_NAME, pal.accent_text);
+                    for (index, stem) in clip.stems.iter().enumerate() {
                         let color = match stem.kind {
                             AudioStemKind::Game => pal.accent_cyan,
                             AudioStemKind::Discord => pal.accent_discord,
                             AudioStemKind::Other => pal.accent_amber,
                             AudioStemKind::Microphone => pal.accent_green,
                         };
-                        pill_badge(ui, stem.kind.short_badge(), color);
+                        pill_badge(ui, &stem.kind.track_name(index), color);
                     }
                 } else {
                     ui.label(

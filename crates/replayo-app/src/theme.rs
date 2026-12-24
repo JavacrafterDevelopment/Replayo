@@ -14,7 +14,10 @@ pub struct ThemePalette {
     pub bg_card_alt: Color32,
     pub bg_elevated: Color32,
     pub border_subtle: Color32,
-    pub accent_violet: Color32,
+    /// Buttons and selections, which have white text on them.
+    pub accent: Color32,
+    /// The same emphasis for text, thin lines and badges.
+    pub accent_text: Color32,
     pub accent_cyan: Color32,
     pub accent_amber: Color32,
     pub accent_crimson: Color32,
@@ -30,22 +33,23 @@ impl ThemePalette {
     pub const fn dark() -> Self {
         Self {
             is_dark: true,
-            bg_void: Color32::from_rgb(10, 12, 18),
-            bg_sidebar: Color32::from_rgb(15, 18, 28),
-            bg_card: Color32::from_rgb(22, 26, 39),
-            bg_card_alt: Color32::from_rgb(28, 33, 49),
-            bg_elevated: Color32::from_rgb(35, 41, 61),
-            border_subtle: Color32::from_rgb(42, 49, 71),
-            accent_violet: Color32::from_rgb(139, 92, 246),
+            bg_void: Color32::from_rgb(14, 14, 15),
+            bg_sidebar: Color32::from_rgb(19, 19, 20),
+            bg_card: Color32::from_rgb(26, 26, 28),
+            bg_card_alt: Color32::from_rgb(35, 35, 37),
+            bg_elevated: Color32::from_rgb(46, 46, 49),
+            border_subtle: Color32::from_rgb(52, 52, 55),
+            accent: Color32::from_rgb(82, 82, 87),
+            accent_text: Color32::from_rgb(208, 208, 213),
             accent_cyan: Color32::from_rgb(34, 211, 238),
             accent_amber: Color32::from_rgb(245, 158, 11),
             accent_crimson: Color32::from_rgb(244, 63, 94),
             accent_green: Color32::from_rgb(16, 185, 129),
             accent_discord: Color32::from_rgb(88, 101, 242),
-            text_primary: Color32::from_rgb(241, 245, 249),
-            text_secondary: Color32::from_rgb(165, 177, 200),
-            text_muted: Color32::from_rgb(107, 119, 146),
-            media_backdrop: Color32::from_rgb(10, 12, 18),
+            text_primary: Color32::from_rgb(243, 243, 245),
+            text_secondary: Color32::from_rgb(180, 180, 185),
+            text_muted: Color32::from_rgb(133, 133, 139),
+            media_backdrop: Color32::from_rgb(14, 14, 15),
         }
     }
 
@@ -58,7 +62,8 @@ impl ThemePalette {
             bg_card_alt: Color32::from_rgb(238, 242, 248),
             bg_elevated: Color32::from_rgb(224, 231, 242),
             border_subtle: Color32::from_rgb(209, 217, 230),
-            accent_violet: Color32::from_rgb(109, 40, 217),
+            accent: Color32::from_rgb(109, 40, 217),
+            accent_text: Color32::from_rgb(109, 40, 217),
             accent_cyan: Color32::from_rgb(8, 145, 178),
             accent_amber: Color32::from_rgb(217, 119, 6),
             accent_crimson: Color32::from_rgb(225, 29, 72),
@@ -102,18 +107,18 @@ fn build_visuals(pal: ThemePalette) -> egui::Visuals {
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_subtle);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
     visuals.widgets.hovered.bg_fill = pal.bg_elevated;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent_violet);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent_text);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, pal.text_primary);
-    visuals.widgets.active.bg_fill = pal.accent_violet;
+    visuals.widgets.active.bg_fill = pal.accent;
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     let sel_alpha = if pal.is_dark { 95 } else { 52 };
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
-        pal.accent_violet.r(),
-        pal.accent_violet.g(),
-        pal.accent_violet.b(),
+        pal.accent.r(),
+        pal.accent.g(),
+        pal.accent.b(),
         sel_alpha,
     );
-    visuals.selection.stroke = Stroke::new(1.0, pal.accent_violet);
+    visuals.selection.stroke = Stroke::new(1.0, pal.accent_text);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals
 }
@@ -215,5 +220,31 @@ pub fn meter_bar(ui: &mut Ui, level: f32, accent: Color32, width: f32) {
             Stroke::new(1.0, pal.border_subtle),
             egui::StrokeKind::Inside,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_mode_is_gray_and_black() {
+        let pal = ThemePalette::dark();
+        for color in [
+            pal.bg_void,
+            pal.bg_sidebar,
+            pal.bg_card,
+            pal.bg_card_alt,
+            pal.bg_elevated,
+            pal.border_subtle,
+            pal.accent,
+            pal.accent_text,
+            pal.text_primary,
+            pal.text_secondary,
+            pal.text_muted,
+        ] {
+            let [r, g, b, _] = color.to_array();
+            assert!(r.max(g).max(b) - r.min(g).min(b) <= 6, "{color:?} has a tint");
+        }
     }
 }

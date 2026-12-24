@@ -12,6 +12,9 @@ pub enum ClipKind {
     Recording,
 }
 
+/// Name of the editor track with the picture.
+pub const VIDEO_TRACK_NAME: &str = "V1 - Game Video";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AudioStemKind {
@@ -26,17 +29,23 @@ impl AudioStemKind {
         match self {
             AudioStemKind::Game => "Game Audio",
             AudioStemKind::Discord => "Discord",
-            AudioStemKind::Other => "Other Audio",
-            AudioStemKind::Microphone => "Microphone",
+            AudioStemKind::Other => "Other Sounds",
+            AudioStemKind::Microphone => "Mic Input",
         }
     }
 
-    pub fn short_badge(self) -> &'static str {
+    /// Name of the editor track this stem is on, counted from 0: "A4 - Mic Input".
+    pub fn track_name(self, index: usize) -> String {
+        format!("A{} - {}", index + 1, self.display_name())
+    }
+
+    /// What versions up to 0.3.2 named this stem's track.
+    pub fn old_track_name(self) -> &'static str {
         match self {
-            AudioStemKind::Game => "GAME",
-            AudioStemKind::Discord => "DISCORD",
-            AudioStemKind::Other => "SYSTEM",
-            AudioStemKind::Microphone => "MIC",
+            AudioStemKind::Game => "Game Audio",
+            AudioStemKind::Discord => "Discord",
+            AudioStemKind::Other => "Other Audio",
+            AudioStemKind::Microphone => "Microphone",
         }
     }
 

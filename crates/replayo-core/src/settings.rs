@@ -69,7 +69,7 @@ pub struct CaptureSettings {
     pub video_bitrate_mbps: u32,
     /// Instant replay buffer window length in seconds. Defaults to 30 seconds.
     pub clip_duration_secs: u32,
-    /// Global hotkey for saving the instant replay clip (e.g., "F8", "Alt+F10").
+    /// Global hotkey for saving the instant replay clip (e.g., "F8", "Ctrl+F+Z").
     pub clip_hotkey: String,
     /// Global hotkey for starting/stopping full plain recording (e.g., "F9", "Ctrl+F9").
     pub record_hotkey: String,
@@ -85,6 +85,8 @@ pub struct CaptureSettings {
     pub open_editor_after_clip: bool,
     /// Show desktop/overlay chime or toast confirmation when clipping.
     pub clip_sound_feedback: bool,
+    /// Show a notice at the top right of the screen when the clip hotkey was pressed.
+    pub clip_overlay: bool,
 }
 
 impl Default for CaptureSettings {
@@ -102,6 +104,7 @@ impl Default for CaptureSettings {
             only_buffer_when_game_open: false,
             open_editor_after_clip: false,
             clip_sound_feedback: true,
+            clip_overlay: true,
         }
     }
 }
@@ -241,6 +244,8 @@ pub struct ReplayoSettings {
     pub minimize_to_tray: bool,
     /// Launch Replayo automatically when Windows starts.
     pub launch_at_startup: bool,
+    /// The version in which the user kept the copy that older versions installed for all users.
+    pub old_copy_kept_in: Option<String>,
     /// Show the onboarding / quick guide banner on the Dashboard.
     pub show_welcome_banner: bool,
 }
@@ -257,6 +262,7 @@ impl Default for ReplayoSettings {
             editor_graphics: true,
             minimize_to_tray: false,
             launch_at_startup: false,
+            old_copy_kept_in: None,
             show_welcome_banner: true,
         }
     }
@@ -381,6 +387,14 @@ pub fn default_clips_dir() -> PathBuf {
         dirs::document_dir().or_else(dirs::home_dir),
         app_data_dir(),
     )
+}
+
+/// Folder for videos exported from FilmCraft: `Videos/Replayo`.
+pub fn exports_dir() -> PathBuf {
+    dirs::video_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Videos")))
+        .unwrap_or_else(app_data_dir)
+        .join("Replayo")
 }
 
 #[cfg(test)]

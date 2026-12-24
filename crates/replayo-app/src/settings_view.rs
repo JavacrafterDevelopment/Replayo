@@ -4,9 +4,10 @@
 
 use egui::{Button, Color32, CornerRadius, RichText, ScrollArea, Slider, Stroke, Ui};
 use replayo_capture::CaptureStatus;
+use replayo_capture::hotkeys::HotkeyRecorder;
 use replayo_core::settings::{
     CustomGameRule, ReplayoSettings, ResolutionPreset, ThemePreference, default_clips_dir,
-    is_msi_install, is_portable_install, uninstaller_exe_path,
+    exports_dir, is_msi_install, is_portable_install, uninstaller_exe_path,
 };
 use replayo_updater::UpdateState;
 
@@ -20,6 +21,10 @@ pub enum SettingsAction {
     CheckForUpdates,
     InstallAvailableUpdate,
     LaunchUninstaller,
+    /// Begin or stop taking the next keys pressed as a hotkey.
+    RecordHotkey(bool),
+    OpenExportsFolder,
+    RemoveOldCopy,
 }
 
 #[derive(Default)]
@@ -28,6 +33,9 @@ pub struct SettingsViewState {
     pub new_rule_exe: String,
     pub new_rule_name: String,
     pub show_token: bool,
+    /// Which hotkey is being recorded: clip, recording or microphone.
+    pub hotkey_target: Option<usize>,
+    pub recorder: HotkeyRecorder,
 }
 
 pub fn show_settings_view(
@@ -49,7 +57,7 @@ pub fn show_settings_view(
             ui.add_space(12.0);
             dirty |= show_video_capture_card(ui, settings);
             ui.add_space(12.0);
-            dirty |= show_hotkeys_card(ui, settings);
+            dirty |= show_hotkeys_card(ui, view, settings, &mut action);
             ui.add_space(12.0);
             dirty |= show_audio_rules_card(ui, view, settings, status, input_devices);
             ui.add_space(12.0);
@@ -88,7 +96,7 @@ fn show_appearance_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
                 } else {
                     "ACTIVE: LIGHT"
                 };
-                pill_badge(ui, active_lbl, pal.accent_violet);
+                pill_badge(ui, active_lbl, pal.accent_text);
             });
         });
         ui.label(
@@ -112,14 +120,14 @@ fn show_appearance_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
                         }),
                 )
                 .fill(if selected {
-                    pal.accent_violet
+                    pal.accent
                 } else {
                     pal.bg_card_alt
                 })
                 .stroke(Stroke::new(
                     1.0,
                     if selected {
-                        pal.accent_violet
+                        pal.accent
                     } else {
                         pal.border_subtle
                     },
@@ -149,7 +157,7 @@ fn show_video_capture_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool 
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 pill_badge(ui, "ANTI-CHEAT SAFE", pal.accent_green);
-                pill_badge(ui, "DEFAULT 30S REPLAY", pal.accent_violet);
+                pill_badge(ui, "DEFAULT 30S REPLAY", pal.accent_text);
             });
         });
         ui.add_space(8.0);
@@ -249,6 +257,16 @@ fn show_video_capture_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool 
                     {
                         dirty = true;
                     }
+                    if ui
+                        .checkbox(
+                            &mut settings.capture.clip_overlay,
+                            "Show a notice over the game when the clip hotkey is pressed",
+                        )
+                        .on_hover_text("Shows in borderless and windowed games.")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
                 });
                 ui.end_row();
             });
@@ -256,18 +274,44 @@ fn show_video_capture_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool 
     dirty
 }
 
-fn show_hotkeys_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
+const HOTKEY_LABELS: [&str; 3] =
+    ["Save Instant Replay Clip", "Start / Stop Full Recording", "Toggle Microphone Mute"];
+
+fn show_hotkeys_card(
+    ui: &mut Ui,
+    view: &mut SettingsViewState,
+    settings: &mut ReplayoSettings,
+    action: &mut Option<SettingsAction>,
+) -> bool {
     let pal = palette(ui.ctx());
     let mut dirty = false;
+    let capture = &mut settings.capture;
+    let hotkeys = [&mut capture.clip_hotkey, &mut capture.record_hotkey, &mut capture.mic_mute_hotkey];
+    if let Some(target) = view.hotkey_target {
+        match std::mem::take(&mut view.recorder) {
+            HotkeyRecorder::Recorded(keys) => {
+                *hotkeys[target] = keys;
+                view.hotkey_target = None;
+                dirty = true;
+            }
+            HotkeyRecorder::Idle => view.hotkey_target = None,
+            listening => view.recorder = listening,
+        }
+    }
+    let used_twice: Vec<bool> = hotkeys
+        .iter()
+        .map(|a| hotkeys.iter().filter(|b| b.eq_ignore_ascii_case(a)).count() > 1)
+        .collect();
+
     card_frame(ui.ctx()).show(ui, |ui| {
         ui.label(
-            RichText::new("Global Hotkeys (RegisterHotKey — Anti-Cheat Safe)")
+            RichText::new("Global Hotkeys")
                 .size(15.5)
                 .strong()
                 .color(pal.text_primary),
         );
         ui.label(
-            RichText::new("Examples: F8, F9, Alt+F10, Ctrl+Shift+S — uses official Windows RegisterHotKey with zero keyboard hooks or polling.")
+            RichText::new("Click a hotkey, then press up to 3 keys together, such as F8, Fn+F8 or Ctrl+F+Z. They work in games without keyboard hooks, so they are safe with anti-cheat.")
                 .size(11.5)
                 .color(pal.text_muted),
         );
@@ -277,60 +321,49 @@ fn show_hotkeys_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
             .num_columns(3)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Save Instant Replay Clip").color(pal.text_secondary));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut settings.capture.clip_hotkey)
-                            .desired_width(140.0),
-                    )
-                    .changed()
-                {
-                    dirty = true;
+                for (index, keys) in hotkeys.into_iter().enumerate() {
+                    ui.label(RichText::new(HOTKEY_LABELS[index]).color(pal.text_secondary));
+                    let listening = view.hotkey_target == Some(index);
+                    let text = match (&view.recorder, listening) {
+                        (HotkeyRecorder::Listening(held), true) if !held.is_empty() => held.clone(),
+                        (_, true) => "Press your keys...".to_owned(),
+                        _ => keys.clone(),
+                    };
+                    let (fill, color) = if listening {
+                        (pal.accent, Color32::WHITE)
+                    } else {
+                        (pal.bg_card_alt, pal.text_primary)
+                    };
+                    let button = Button::new(RichText::new(text).strong().color(color))
+                        .min_size(egui::vec2(190.0, 28.0))
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(7));
+                    if ui.add(button).clicked() {
+                        view.hotkey_target = (!listening).then_some(index);
+                        view.recorder = HotkeyRecorder::Listening(String::new());
+                        *action = Some(SettingsAction::RecordHotkey(!listening));
+                    }
+                    if listening {
+                        ui.label(RichText::new("Esc cancels").size(11.5).color(pal.text_muted));
+                    } else if used_twice[index] {
+                        ui.label(
+                            RichText::new("Used twice: only one of them works")
+                                .size(11.5)
+                                .color(pal.accent_amber),
+                        );
+                    } else {
+                        hotkey_quick_picker(ui, HOTKEY_LABELS[index], keys, &mut dirty);
+                    }
+                    ui.end_row();
                 }
-                hotkey_quick_picker(
-                    ui,
-                    "hk_clip_presets",
-                    &mut settings.capture.clip_hotkey,
-                    &mut dirty,
-                );
-                ui.end_row();
-
-                ui.label(RichText::new("Start / Stop Full Recording").color(pal.text_secondary));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut settings.capture.record_hotkey)
-                            .desired_width(140.0),
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-                hotkey_quick_picker(
-                    ui,
-                    "hk_rec_presets",
-                    &mut settings.capture.record_hotkey,
-                    &mut dirty,
-                );
-                ui.end_row();
-
-                ui.label(RichText::new("Toggle Microphone Mute").color(pal.text_secondary));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut settings.capture.mic_mute_hotkey)
-                            .desired_width(140.0),
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-                hotkey_quick_picker(
-                    ui,
-                    "hk_mic_presets",
-                    &mut settings.capture.mic_mute_hotkey,
-                    &mut dirty,
-                );
-                ui.end_row();
             });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Does F8 only work together with Fn? Then your keyboard sends a media key for F8 alone. Click the hotkey and press F8 by itself: Replayo remembers whatever your keyboard sends. Most keyboards do not tell Windows about Fn, so a hotkey with Fn can show up here without it and still need it.")
+                .size(11.5)
+                .color(pal.text_muted),
+        );
     });
     dirty
 }
@@ -339,19 +372,7 @@ fn hotkey_quick_picker(ui: &mut Ui, id: &str, target: &mut String, dirty: &mut b
     egui::ComboBox::from_id_salt(id)
         .selected_text("Presets")
         .show_ui(ui, |ui| {
-            for preset in [
-                "F6",
-                "F7",
-                "F8",
-                "F9",
-                "F10",
-                "F11",
-                "F12",
-                "Alt+F9",
-                "Alt+F10",
-                "Ctrl+Shift+S",
-                "Ctrl+Shift+R",
-            ] {
+            for preset in ["F6", "F7", "F8", "F9", "F10", "Alt+F9", "Alt+F10", "Ctrl+Shift+S"] {
                 if ui
                     .selectable_label(target.eq_ignore_ascii_case(preset), preset)
                     .clicked()
@@ -416,7 +437,7 @@ fn show_audio_rules_card(
             if ui
                 .checkbox(
                     &mut settings.audio.separate_game_audio,
-                    "Separate Open Game Audio (A1)",
+                    "A1 - Game Audio",
                 )
                 .changed()
             {
@@ -425,7 +446,7 @@ fn show_audio_rules_card(
             if ui
                 .checkbox(
                     &mut settings.audio.separate_discord_audio,
-                    "Separate Open Voice Chat Audio (A2)",
+                    "A2 - Discord",
                 )
                 .changed()
             {
@@ -434,7 +455,7 @@ fn show_audio_rules_card(
             if ui
                 .checkbox(
                     &mut settings.audio.separate_other_audio,
-                    "Separate System Audio (A3)",
+                    "A3 - Other Sounds",
                 )
                 .changed()
             {
@@ -443,7 +464,7 @@ fn show_audio_rules_card(
             if ui
                 .checkbox(
                     &mut settings.audio.capture_microphone,
-                    "Record Microphone Track (A4)",
+                    "A4 - Mic Input",
                 )
                 .changed()
             {
@@ -694,6 +715,26 @@ fn show_storage_card(
                 *action = Some(SettingsAction::ResetClipsFolder);
             }
         });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Videos you export from FilmCraft:").color(pal.text_secondary));
+            ui.label(
+                RichText::new(exports_dir().to_string_lossy())
+                    .monospace()
+                    .color(pal.text_primary),
+            );
+            if ui
+                .add(
+                    Button::new(RichText::new("Open Folder").color(pal.text_primary))
+                        .fill(pal.bg_card_alt)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(6)),
+                )
+                .clicked()
+            {
+                *action = Some(SettingsAction::OpenExportsFolder);
+            }
+        });
     });
 }
 
@@ -710,7 +751,7 @@ fn show_updates_card(
     card_frame(ui.ctx()).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Instant Self-Updater & Release Info")
+                RichText::new("Updates")
                     .size(15.5)
                     .strong()
                     .color(pal.text_primary),
@@ -722,7 +763,7 @@ fn show_updates_card(
                     "WINDOWS MSI INSTALL"
                 };
                 pill_badge(ui, mode_label, pal.accent_green);
-                pill_badge(ui, &format!("v{current_version}"), pal.accent_violet);
+                pill_badge(ui, &format!("v{current_version}"), pal.accent_text);
             });
         });
         ui.add_space(8.0);
@@ -755,7 +796,7 @@ fn show_updates_card(
             if ui
                 .checkbox(
                     &mut settings.updates.auto_update,
-                    "Auto-check and install updates on launch",
+                    "Install updates automatically when Replayo starts",
                 )
                 .changed()
             {
@@ -806,7 +847,7 @@ fn show_updates_card(
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(pal.accent_violet)
+                    .fill(pal.accent)
                     .corner_radius(CornerRadius::same(7)),
                 )
                 .clicked()
@@ -817,7 +858,7 @@ fn show_updates_card(
             match update_state {
                 UpdateState::Idle => {
                     ui.label(
-                        RichText::new("Ready to check GitHub Releases + updates branch")
+                        RichText::new("Replayo looks for updates when it starts and every 3 hours.")
                             .color(pal.text_muted),
                     );
                 }
@@ -840,7 +881,7 @@ fn show_updates_card(
                     if ui
                         .add(
                             Button::new(
-                                RichText::new(format!("Download & Update to v{}", upd.version))
+                                RichText::new(format!("Restart to update to v{}", upd.version))
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -852,31 +893,6 @@ fn show_updates_card(
                         *action = Some(SettingsAction::InstallAvailableUpdate);
                     }
                 }
-                UpdateState::Downloading {
-                    version,
-                    downloaded,
-                    total,
-                } => {
-                    let pct = total
-                        .filter(|&t| t > 0)
-                        .map(|t| (*downloaded as f32) / (t as f32))
-                        .unwrap_or(0.0);
-                    ui.add(
-                        egui::ProgressBar::new(pct)
-                            .desired_width(220.0)
-                            .text(format!(
-                                "Downloading v{version} ({:.1} MB)",
-                                (*downloaded as f32) / 1_048_576.0
-                            )),
-                    );
-                }
-                UpdateState::Applying { version } | UpdateState::ReadyToRestart { version } => {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(format!("Installing v{version} and relaunching..."))
-                            .color(pal.accent_green),
-                    );
-                }
                 UpdateState::Failed(err) => {
                     ui.label(
                         RichText::new(format!("Update notice: {err}")).color(pal.accent_amber),
@@ -884,6 +900,20 @@ fn show_updates_card(
                 }
             }
         });
+
+        if settings.old_copy_kept_in.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("An older copy of Replayo is still installed for all users of this PC.")
+                        .size(11.5)
+                        .color(pal.accent_amber),
+                );
+                if ui.button("Remove it").clicked() {
+                    *action = Some(SettingsAction::RemoveOldCopy);
+                }
+            });
+        }
 
         if is_msi_install() && uninstaller_exe_path().is_some() {
             ui.add_space(10.0);

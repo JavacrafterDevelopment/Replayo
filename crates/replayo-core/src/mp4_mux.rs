@@ -108,12 +108,17 @@ impl ClipMuxer {
     }
 
     pub fn write_video(&mut self, pkt: &EncodedVideoPacket) -> Result<(), String> {
+        self.write_video_lasting(pkt, pkt.duration_ticks)
+    }
+
+    /// Writes `pkt`, shown for `duration_ticks` instead of its own duration.
+    pub fn write_video_lasting(&mut self, pkt: &EncodedVideoPacket, duration_ticks: u32) -> Result<(), String> {
         self.mux
             .write_sample(
                 self.video_track,
                 WriteSample {
                     data: &pkt.avcc_data,
-                    duration: pkt.duration_ticks.max(1),
+                    duration: duration_ticks.max(1),
                     composition_offset: 0,
                     is_sync: pkt.keyframe,
                 },

@@ -8191,7 +8191,9 @@ dependencies = [
  "craft-video",
  "log",
  "replayo-core",
+ "skrifa 0.47.0",
  "thiserror 2.0.21",
+ "tiny-skia",
  "windows",
  "windows-core",
 ]

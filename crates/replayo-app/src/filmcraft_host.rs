@@ -14,7 +14,7 @@ use filmcraft_engine::Session;
 use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_engine::settings::MemoryPrefs;
 use filmcraft_ui_egui::FilmcraftApp;
-use replayo_core::settings::{ReplayoSettings, ThemePreference, app_data_dir};
+use replayo_core::settings::{ReplayoSettings, ThemePreference, app_data_dir, exports_dir};
 
 use crate::editor_graphics::{self, Prepared, StartMark};
 use crate::{
@@ -122,11 +122,37 @@ impl FilmcraftHost {
         }
     }
 
+    pub fn is_exporting(&mut self) -> bool {
+        self.opened().is_some_and(|app| {
+            let running = |job: &filmcraft_engine::Job| {
+                !job.progress.finished.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            app.session.export_queue.is_active() || app.session.jobs.iter().any(running)
+        })
+    }
+
+    pub fn has_unsaved_changes(&mut self) -> bool {
+        self.opened().is_some_and(|app| app.session.is_dirty())
+    }
+
     pub fn on_exit(&mut self) {
         if let Some(app) = self.opened() {
             app.embedded_on_exit();
         }
         self.graphics_mark.clear();
+    }
+}
+
+/// Exports go to `Videos/Replayo` unless the user chose another folder in FilmCraft.
+fn use_exports_folder(session: &mut Session) {
+    let dir = exports_dir();
+    let folder = &mut session.prefs.general.default_output_folder;
+    if !folder.trim().is_empty() {
+        return;
+    }
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => *folder = dir.to_string_lossy().into_owned(),
+        Err(err) => log::warn!("Exports do not go to {}: {err}", dir.display()),
     }
 }
 
@@ -141,6 +167,7 @@ fn create(
     let mut autosave_cfg = AutosaveConfig::new(app_data_dir().join("filmcraft_autosave"));
     autosave_cfg.local_offset = local_offset;
     let _ = session.start_autosave(autosave_cfg);
+    use_exports_folder(&mut session);
     if session.prefs.memory.frame_cache_mb == MemoryPrefs::default().frame_cache_mb {
         session.prefs.memory.frame_cache_mb = MONITOR_CACHE_MB;
     }
