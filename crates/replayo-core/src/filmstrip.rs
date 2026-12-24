@@ -15,6 +15,9 @@ const MAGIC: &[u8; 4] = b"RFS1";
 pub const DEFAULT_FRAME_COUNT: usize = 16;
 const THUMB_MAX_WIDTH: u32 = 320;
 const THUMB_MAX_HEIGHT: u32 = 180;
+/// The still on a clip's card is drawn larger than the scrub frames, so it is kept sharper.
+const POSTER_MAX_WIDTH: u32 = 640;
+const POSTER_MAX_HEIGHT: u32 = 360;
 
 /// Decoded filmstrip frames held in memory for instant cursor-scrub previews on Dashboard clip tiles.
 #[derive(Clone)]
@@ -41,16 +44,66 @@ impl Filmstrip {
     }
 }
 
-/// Generates a 16-frame JPEG-packed filmstrip (`filmstrip.bin`) directly from an MP4 video file
-/// in pure Rust so the Dashboard can scrub through every clip on hover with zero external binaries.
-pub fn generate_filmstrip_from_mp4(mp4_path: &Path, out_path: &Path, frame_count: usize) -> Result<Filmstrip, String> {
-    let services = FsServices;
+fn open_mp4(mp4_path: &Path) -> Result<Mp4Source, String> {
     let path_str = mp4_path.to_string_lossy();
-    let reader = services
+    let reader = FsServices
         .reader(&path_str)
         .ok_or_else(|| "filesystem reader unavailable".to_string())?
         .map_err(|e| format!("failed to open {}: {e}", mp4_path.display()))?;
-    let source = Mp4Source::open_reader(&path_str, reader).map_err(|e| format!("failed to probe MP4 {}: {e}", mp4_path.display()))?;
+    Mp4Source::open_reader(&path_str, reader).map_err(|e| format!("failed to probe MP4 {}: {e}", mp4_path.display()))
+}
+
+/// The still picture for a clip's card: the cached one at `poster_path`, or the frame at
+/// `at_ms` of the video, which is then cached there.
+pub fn load_or_create_poster(video_path: &Path, poster_path: &Path, at_ms: u64) -> Result<FilmstripFrame, String> {
+    if let Ok(bytes) = std::fs::read(poster_path)
+        && let Ok(img) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
+    {
+        return Ok(frame_of(img.to_rgba8()));
+    }
+
+    let source = open_mp4(video_path)?;
+    let end = source.info().duration.0.max(1);
+    let at = Tick::from_seconds_f64(at_ms as f64 / 1000.0).0.clamp(0, end - 1);
+    let decode = |time: Tick| source.video_frame(FrameRequest { time, scale: 0.5 });
+    let frame = decode(Tick(at))
+        .or_else(|_| decode(Tick::ZERO))
+        .map_err(|e| format!("failed decoding card picture: {e}"))?;
+    let img = RgbaImage::from_raw(frame.width, frame.height, frame.to_rgba8())
+        .ok_or_else(|| "invalid decoded RGBA frame size".to_string())?;
+    let (w, h) = fit_dims(frame.width, frame.height, POSTER_MAX_WIDTH, POSTER_MAX_HEIGHT);
+    let img = if (w, h) == img.dimensions() {
+        img
+    } else {
+        image::imageops::resize(&img, w, h, FilterType::Triangle)
+    };
+
+    let mut jpeg = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img.clone())
+        .to_rgb8()
+        .write_to(&mut jpeg, ImageFormat::Jpeg)
+        .map_err(|e| format!("failed encoding card picture: {e}"))?;
+    // A read-only clips folder only costs the cache.
+    let tmp = poster_path.with_extension("jpg.tmp");
+    if std::fs::write(&tmp, jpeg.into_inner()).is_ok() {
+        let _ = std::fs::rename(&tmp, poster_path);
+    }
+    Ok(frame_of(img))
+}
+
+fn frame_of(img: RgbaImage) -> FilmstripFrame {
+    let (width, height) = img.dimensions();
+    FilmstripFrame {
+        width,
+        height,
+        rgba: img.into_raw(),
+    }
+}
+
+/// Generates a 16-frame JPEG-packed filmstrip (`filmstrip.bin`) directly from an MP4 video file
+/// in pure Rust so the Dashboard can scrub through every clip on hover with zero external binaries.
+pub fn generate_filmstrip_from_mp4(mp4_path: &Path, out_path: &Path, frame_count: usize) -> Result<Filmstrip, String> {
+    let source = open_mp4(mp4_path)?;
     let info = source.info().clone();
     let duration_ticks = info.duration.0.max(1);
     let count = frame_count.clamp(4, 32);

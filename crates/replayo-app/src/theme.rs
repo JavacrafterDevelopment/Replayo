@@ -1,7 +1,7 @@
 //! Adaptive Dark & Light theme palettes (following OS system theme by default)
 //! and reusable UI helpers for Replayo.
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use replayo_core::settings::ThemePreference;
 
 /// Resolved color palette for the active theme (Dark or Light).
@@ -137,6 +137,18 @@ pub fn apply_theme_preference(ctx: &egui::Context, pref: ThemePreference) {
         ThemePreference::Light => egui::ThemePreference::Light,
     };
     ctx.set_theme(egui_pref);
+}
+
+/// The semibold interface font, or the regular one until the framework has loaded it: egui panics
+/// when asked for a family it does not have.
+pub fn semibold(ctx: &egui::Context, size: f32) -> FontId {
+    let family = FontFamily::Name("semibold".into());
+    let known = ctx.fonts(|f| f.definitions().families.contains_key(&family));
+    if known {
+        FontId::new(size, family)
+    } else {
+        FontId::proportional(size)
+    }
 }
 
 pub fn card_frame(ctx: &egui::Context) -> Frame {

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use replayo_core::filmstrip::{DEFAULT_FRAME_COUNT, write_filmstrip_from_rgba_samples};
-use replayo_core::library::{AudioStemInfo, AudioStemKind, ClipEntry, ClipKind, new_bundle_dir};
+use replayo_core::library::{
+    AudioStemInfo, AudioStemKind, ClipEntry, ClipKind, file_size, new_bundle_dir,
+};
 use replayo_core::mp4_mux::{CAPTURE_TIMESCALE, ClipMuxer, EncodedVideoPacket, write_clip_mp4};
 use replayo_core::wav::{
     SAMPLE_RATE, StreamingWavWriter, f32_to_i16, has_audible_signal, mix_stems_stereo, write_stereo_f32_as_i16_wav,
@@ -337,6 +339,7 @@ impl ReplaySnapshot {
         }
 
         let now = Utc::now();
+        let size_bytes = file_size(&clip_mp4);
         let title = format!("{game_name} Clip • {}", chrono::Local::now().format("%b %d %H:%M:%S"));
         let entry = ClipEntry {
             id: format!("clip_{}", now.timestamp_millis()),
@@ -355,6 +358,7 @@ impl ReplaySnapshot {
             filmstrip_path,
             fcproj_path,
             stems: stem_infos,
+            size_bytes,
         };
         entry.save_metadata()?;
         Ok(entry)
@@ -573,6 +577,7 @@ impl PlainRecordingSession {
         }
 
         let now = Utc::now();
+        let size_bytes = file_size(&clip_mp4);
         let entry = ClipEntry {
             id: format!("rec_{}", now.timestamp_millis()),
             title: format!("{} Recording • {}", self.game_name, chrono::Local::now().format("%b %d %H:%M:%S")),
@@ -590,6 +595,7 @@ impl PlainRecordingSession {
             filmstrip_path,
             fcproj_path,
             stems: stem_infos,
+            size_bytes,
         };
         entry.save_metadata()?;
         match self.write_error {

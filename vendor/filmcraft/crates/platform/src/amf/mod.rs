@@ -17,6 +17,9 @@ use filmcraft_export::ColorSignal;
 
 pub use session::{Codec, Config, Packet, Profile, Session};
 
+use crate::encoder_check::{Check, known};
+
+static H264_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static HEVC_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static HEVC_HDR_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static AV1_AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -27,8 +30,36 @@ pub fn is_available() -> bool {
     hevc_available() || av1_available()
 }
 
+/// Whether this system has an AMD GPU whose H.264 encoder opens.
+pub fn h264_available() -> bool {
+    if let Some(answer) = known(Check::AmfH264) {
+        return answer;
+    }
+    *H264_AVAILABLE.get_or_init(|| {
+        let probe = Config {
+            width: 640,
+            height: 360,
+            fps: (30, 1),
+            bitrate_kbps: 2000,
+            max_bitrate_kbps: 3000,
+            cbr: false,
+            keyint: 30,
+            profile: Profile::H264High,
+            signal: ColorSignal::default(),
+        };
+        let res = Session::open(&probe);
+        if let Err(why) = &res {
+            log::info!("no AMD AMF H.264 encoder: {why}");
+        }
+        res.is_ok()
+    })
+}
+
 /// Whether this system has an AMD GPU with hardware HEVC encoding.
 pub fn hevc_available() -> bool {
+    if let Some(answer) = known(Check::AmfHevc) {
+        return answer;
+    }
     *HEVC_AVAILABLE.get_or_init(|| {
         let probe = Config {
             width: 640,
@@ -51,6 +82,9 @@ pub fn hevc_available() -> bool {
 
 /// Whether this system has an AMD GPU with hardware HEVC Main 10 (HDR) encoding.
 pub fn hevc_hdr_available() -> bool {
+    if let Some(answer) = known(Check::AmfHevcHdr) {
+        return answer;
+    }
     *HEVC_HDR_AVAILABLE.get_or_init(|| {
         let probe = Config {
             width: 640,

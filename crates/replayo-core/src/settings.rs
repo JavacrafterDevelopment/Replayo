@@ -235,6 +235,8 @@ pub struct ReplayoSettings {
     pub theme: ThemePreference,
     /// Directory where clips, recordings, WAV stems, and `.fcproj` files are stored.
     pub clips_dir: Option<String>,
+    /// Let the FilmCraft editor use the graphics card for its preview, decoding and export.
+    pub editor_graphics: bool,
     /// Minimize to system tray / run quietly when window is closed.
     pub minimize_to_tray: bool,
     /// Launch Replayo automatically when Windows starts.
@@ -252,6 +254,7 @@ impl Default for ReplayoSettings {
             updates: UpdateSettings::default(),
             theme: ThemePreference::System,
             clips_dir: None,
+            editor_graphics: true,
             minimize_to_tray: false,
             launch_at_startup: false,
             show_welcome_banner: true,

@@ -276,6 +276,7 @@ mod tests {
                 AudioStemInfo { kind: AudioStemKind::Other, track_name: "Other Audio".into(), path: other_wav, has_audio: true },
                 AudioStemInfo { kind: AudioStemKind::Microphone, track_name: "Microphone".into(), path: mic_wav, has_audio: true },
             ],
+            size_bytes: 0,
         };
 
         let mut session = Session::new(Arc::new(FsServices));

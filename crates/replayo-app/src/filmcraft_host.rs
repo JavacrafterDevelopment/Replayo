@@ -1,8 +1,12 @@
 //! Owns the embedded FilmCraft editor and creates it the first time it is needed. Its GPU
 //! pipelines, codec probes, audio devices and worker threads cost seconds and a lot of memory, so
 //! sessions that only record and clip never pay for them.
+//!
+//! Everything that runs in a graphics driver is kept off the UI thread, and out of this process
+//! where possible: a slow driver would freeze the window and a faulty one would close it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use craft::dialogs::service::FilePanels;
 use eframe::egui_wgpu::RenderState;
@@ -10,9 +14,13 @@ use filmcraft_engine::Session;
 use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_engine::settings::MemoryPrefs;
 use filmcraft_ui_egui::FilmcraftApp;
-use replayo_core::settings::{ThemePreference, app_data_dir};
+use replayo_core::settings::{ReplayoSettings, ThemePreference, app_data_dir};
 
-use crate::{filmcraft_audio, filmcraft_audio_in, local_offset, theme_mode_str};
+use crate::editor_graphics::{self, Prepared, StartMark};
+use crate::{
+    encoder_check, filmcraft_audio, filmcraft_audio_in, local_offset, register_gpu_frame_renderer,
+    theme_mode_str,
+};
 
 /// Decoded video FilmCraft may cache. Its own default (1 GiB) suits long projects of many sources;
 /// this still holds several seconds of 1080p60, plenty for a clip.
@@ -29,6 +37,19 @@ pub struct FilmcraftHost {
     app: Option<Box<FilmcraftApp>>,
     panels: Option<FilePanels>,
     render_state: Option<RenderState>,
+    /// The preview's pipelines while they are being built. The preview uses the CPU until then.
+    graphics: Option<Receiver<Prepared>>,
+    graphics_mark: StartMark,
+    /// The editor may use the graphics card in this run.
+    uses_graphics: bool,
+}
+
+/// What the first visit to the editor found out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    Normally,
+    /// Replayo closed while the editor was starting on the graphics card, so that is now off.
+    GraphicsTurnedOff,
 }
 
 impl FilmcraftHost {
@@ -37,6 +58,9 @@ impl FilmcraftHost {
             app: None,
             panels: Some(panels),
             render_state,
+            graphics: None,
+            graphics_mark: StartMark::new(app_data_dir().join("editor-graphics-start")),
+            uses_graphics: false,
         }
     }
 
@@ -51,11 +75,58 @@ impl FilmcraftHost {
         }
     }
 
-    /// The editor, created now if this is its first use.
-    pub fn open(&mut self, ctx: &egui::Context, theme: ThemePreference) -> &mut FilmcraftApp {
-        let (panels, render_state) = (&mut self.panels, &mut self.render_state);
-        self.app
-            .get_or_insert_with(|| Box::new(create(ctx, theme, panels.take(), render_state.take())))
+    /// Creates the editor. Turns `editor_graphics` off in `settings` if it closed Replayo last time.
+    pub fn open(&mut self, ctx: &egui::Context, settings: &mut ReplayoSettings) -> Opened {
+        let failed = self.graphics_mark.take_failure() && settings.editor_graphics;
+        if failed {
+            settings.editor_graphics = false;
+            log::error!("Replayo closed last time while the editor was starting on the graphics card");
+        }
+        self.uses_graphics = settings.editor_graphics;
+        if self.uses_graphics {
+            encoder_check::start();
+            let _hw_decoders = filmcraft_platform::register();
+            register_gpu_frame_renderer();
+            if let Some(render_state) = self.render_state.take() {
+                let mark = self.graphics_mark.hold();
+                self.graphics = Some(editor_graphics::build(render_state, mark, ctx.clone()));
+            }
+        }
+        self.app = Some(Box::new(create(ctx, settings.theme, self.panels.take())));
+        if failed {
+            Opened::GraphicsTurnedOff
+        } else {
+            Opened::Normally
+        }
+    }
+
+    /// Hands the pipelines to the editor once they are built.
+    pub fn poll_graphics(&mut self) {
+        let Some(built) = self.graphics.as_ref().map(Receiver::try_recv) else {
+            return;
+        };
+        match (built, &mut self.app) {
+            (Ok(prepared), Some(app)) => {
+                app.install_gpu(prepared);
+                self.graphics = None;
+            }
+            (Err(TryRecvError::Disconnected), _) => self.graphics = None,
+            _ => {}
+        }
+    }
+
+    /// A clip is about to be decoded and drawn, which is when a driver sees its first real work.
+    pub fn watch_clip_start(&self) {
+        if self.uses_graphics {
+            self.graphics_mark.hold().settle_in_background();
+        }
+    }
+
+    pub fn on_exit(&mut self) {
+        if let Some(app) = self.opened() {
+            app.embedded_on_exit();
+        }
+        self.graphics_mark.clear();
     }
 }
 
@@ -63,9 +134,7 @@ fn create(
     ctx: &egui::Context,
     theme: ThemePreference,
     panels: Option<FilePanels>,
-    render_state: Option<RenderState>,
 ) -> FilmcraftApp {
-    let _hw_decoders = filmcraft_platform::register();
     limit_decoder_memory();
 
     let mut session = Session::default();
@@ -86,9 +155,6 @@ fn create(
     }
     app.disable_updates();
     app.set_embedded_theme_mode(theme_mode_str(theme));
-    if let Some(rs) = render_state {
-        app.set_wgpu(rs);
-    }
     if let Ok(audio_out) = catch_unwind(AssertUnwindSafe(filmcraft_audio::CpalOut::new)) {
         app.audio = Some(Box::new(audio_out));
     } else {

@@ -250,7 +250,9 @@ mod win {
         let mut pid = 0u32;
         // SAFETY: valid out pointer to stack `u32`.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == 0 {
+        // Replayo's own windows are never a game. Asking one for its title also waits for the UI
+        // thread, which at exit is itself waiting for the capture thread that runs this.
+        if pid == 0 || pid == std::process::id() {
             return None;
         }
         let title = window_title(hwnd);

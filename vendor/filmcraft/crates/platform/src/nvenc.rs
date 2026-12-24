@@ -50,6 +50,7 @@ use filmcraft_isobmff::{Av1Config, HevcConfig};
 
 pub use self::session::{Caps, Codec, Params, Sei, Signal};
 use self::session::{Locked, Session, Submitted};
+use crate::encoder_check::{Check, known};
 
 /// H.264 profile (`profile_idc` 66 / 77 / 100), or HEVC / AV1 Main (8-bit 4:2:0) / Main 10 (10-bit 4:2:0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +175,9 @@ pub type NvencH264 = Nvenc;
 
 /// Whether this system has an NVIDIA GPU with a driver that has NVENC.
 pub fn available() -> bool {
+    if let Some(answer) = known(Check::NvencH264) {
+        return answer;
+    }
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| Session::open().is_ok())
 }
@@ -237,6 +241,9 @@ impl ProbeAnswer {
 /// Whether this system's NVENC can encode HEVC: a session opened and an HEVC encoder created for a
 /// small picture, once (the answer is kept). One of the probes that make the H.265 export format available.
 pub fn hevc_available() -> bool {
+    if let Some(answer) = known(Check::NvencHevc) {
+        return answer;
+    }
     HEVC_AVAILABLE.get(|| {
         let probe = Config {
             width: 640,
@@ -292,6 +299,9 @@ pub fn warm_hevc_probe() {
 /// opened for a small picture, once (the answer is kept). What makes HDR H.265 exports possible:
 /// `filmcraft_export::hdr_available(Format::Hevc)`.
 pub fn hevc_hdr_available() -> bool {
+    if let Some(answer) = known(Check::NvencHevcHdr) {
+        return answer;
+    }
     HEVC_HDR_AVAILABLE.get(|| {
         if !hevc_available() {
             return false;
@@ -338,6 +348,9 @@ pub fn hevc_probed() -> bool {
 /// Whether this system's NVENC can encode AV1: a session opened and an AV1 encoder created for a
 /// small picture, once (the answer is kept). What makes the AV1 export format available.
 pub fn av1_available() -> bool {
+    if let Some(answer) = known(Check::NvencAv1) {
+        return answer;
+    }
     *AV1_AVAILABLE.get_or_init(|| {
         let probe = Config {
             width: 640,
@@ -391,6 +404,9 @@ pub fn warm_av1_probe() {
 /// opened for a small picture, once (the answer is kept). What makes HDR AV1 exports possible:
 /// `filmcraft_export::hdr_available(Format::Av1)`.
 pub fn av1_hdr_available() -> bool {
+    if let Some(answer) = known(Check::NvencAv1Hdr) {
+        return answer;
+    }
     *AV1_HDR_AVAILABLE.get_or_init(|| {
         if !av1_available() {
             return false;

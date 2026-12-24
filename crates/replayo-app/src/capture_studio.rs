@@ -3,7 +3,7 @@
 //! external apps (such as open games or Discord) when they are actually running on your PC.
 
 use egui::{Button, Color32, CornerRadius, RichText, ScrollArea, Slider, Stroke, Ui};
-use replayo_capture::CaptureStatus;
+use replayo_capture::{CaptureMode, CaptureStatus};
 use replayo_capture::game_detect::RunningWindow;
 use replayo_core::settings::ReplayoSettings;
 
@@ -153,15 +153,25 @@ fn show_target_and_buffer_col(
     ui.add_space(12.0);
 
     card_frame(ui.ctx()).show(ui, |ui| {
-        ui.label(
-            RichText::new("Instant Replay Buffer & Plain Recording")
-                .size(15.5)
-                .strong()
-                .color(pal.text_primary),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Instant Replay Buffer & Plain Recording")
+                    .size(15.5)
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (state, color) = match status.mode {
+                    CaptureMode::PlainRecording => ("RECORDING", pal.accent_crimson),
+                    CaptureMode::ReplayBuffering => ("BUFFERING", pal.accent_green),
+                    CaptureMode::Idle => ("PAUSED", pal.accent_amber),
+                };
+                pill_badge(ui, state, color);
+            });
+        });
         ui.add_space(8.0);
 
-        let is_buffering = !matches!(status.mode, replayo_capture::CaptureMode::Idle);
+        let is_buffering = !matches!(status.mode, CaptureMode::Idle);
         let target = status.target_buffer_secs.max(1) as f32;
         let fill_frac = (status.buffer_secs / target).clamp(0.0, 1.0);
 
@@ -210,7 +220,7 @@ fn show_target_and_buffer_col(
                 *action = Some(StudioAction::SaveClip);
             }
 
-            let is_rec = matches!(status.mode, replayo_capture::CaptureMode::PlainRecording);
+            let is_rec = matches!(status.mode, CaptureMode::PlainRecording);
             let rec_btn = Button::new(
                 RichText::new(if is_rec {
                     format!(
