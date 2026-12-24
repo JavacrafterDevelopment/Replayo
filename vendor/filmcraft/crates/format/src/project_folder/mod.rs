@@ -162,7 +162,7 @@ fn encode_at(folder: &Path, records: ProjectRecords, destination: &Path) -> io::
 fn decode_at(folder: &Path, mut records: ProjectRecords, destination: &Path) -> io::Result<(Vec<u8>, Loaded)> {
     paths::rebase(&mut records, &folder.join(ROOT), destination)?;
     let bytes = serde_json::to_vec(&records.into_document().map_err(invalid)?)?;
-    let loaded = crate::decode(&bytes).map_err(invalid)?;
+    let loaded = crate::decode(&bytes).map_err(|e| invalid(crate::error_text(&e)))?;
     Ok((bytes, loaded))
 }
 
@@ -184,7 +184,7 @@ fn write_payload(folder: &Path, value: Value, write_new: &mut impl FnMut(&Path, 
 pub fn records_from(source: &Path, folder: &Path) -> io::Result<ProjectRecords> {
     let mut records = {
         let bytes = read_regular_file_bounded(source, MAX_PROJECT_BYTES)?;
-        crate::decode(&bytes).map_err(invalid)?;
+        crate::decode(&bytes).map_err(|e| invalid(crate::error_text(&e)))?;
         ProjectRecords::split(&bytes).map_err(invalid)?
     };
     check_record_count(records.bins.len(), records.items.len())?;

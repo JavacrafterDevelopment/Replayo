@@ -44,7 +44,7 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
                 "force": true,
             }),
         )
-        .map_err(|e| format!("failed to initialize FilmCraft project: {e}"))?;
+        .map_err(|e| format!("failed to initialize Video Editor project: {e}"))?;
 
     let video_item_id = import_single_file(session, &clip.video_path.to_string_lossy())?;
 
@@ -238,7 +238,7 @@ fn import_single_file(session: &mut Session, path: &str) -> Result<filmcraft_pro
                 .and_then(Value::as_array)
                 .and_then(|e| e.first())
                 .and_then(Value::as_str)
-                .unwrap_or("FilmCraft returned no item id");
+                .unwrap_or("the Video Editor returned no item id");
             format!("failed to import {path}: {reason}")
         })?;
     log::debug!("Imported {path} in {} ms", started.elapsed().as_millis());

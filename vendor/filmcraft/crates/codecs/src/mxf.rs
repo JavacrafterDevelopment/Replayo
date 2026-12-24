@@ -426,7 +426,7 @@ impl MxfSource {
                 Codec::Mpeg2 if mpeg.is_some() => mpeg.as_ref().map(|m| m.0.codec_name()).unwrap_or_default(),
                 Codec::CinemaDng => cinema_dng_codec(dng_probe.as_ref(), &mut dng, &mut unsupported),
                 other => {
-                    let why = format!("{} video in MXF (FilmCraft has no {} decoder)", other.name(), other.name());
+                    let why = format!("{} video in MXF (Video Editor has no {} decoder)", other.name(), other.name());
                     unsupported = Some(why);
                     format!("{} (unsupported)", other.name())
                 }

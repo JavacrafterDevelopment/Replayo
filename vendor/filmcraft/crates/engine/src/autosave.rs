@@ -778,7 +778,7 @@ pub fn load_candidate(c: &RecoveryCandidate) -> Result<filmcraft_format::Loaded,
         let checkpoint = serde_json::from_slice(pointer).map_err(|e| e.to_string())?;
         return filmcraft_format::project_folder::load_checkpoint(&c.dir, &checkpoint).map_err(|e| e.to_string());
     }
-    filmcraft_format::decode(&b).map_err(|e| e.to_string())
+    filmcraft_format::decode(&b).map_err(|e| filmcraft_format::error_text(&e))
 }
 
 pub fn discard_candidate(c: &RecoveryCandidate) -> io::Result<()> {

@@ -60,7 +60,7 @@ pub(crate) fn check_status(v: &Value) -> Result<crate::control_holds::Apply, Str
             let release = craft::update::Release {
                 tag: text(available, "tag").unwrap_or_else(|| format!("v{version}")),
                 version: craft::update::parse_version(&version),
-                name: text(available, "name").unwrap_or_else(|| format!("FilmCraft {version}")),
+                name: text(available, "name").unwrap_or_else(|| format!("Video Editor {version}")),
                 html_url: text(available, "url").unwrap_or_default(),
                 ..Default::default()
             };
@@ -125,8 +125,8 @@ fn update_words() -> UpdateWords {
     }
     UpdateWords::english().localized_in(&Words::new(|word| match word.english {
         "Check for Updates" => own("Check for Updates…").map(|text| text.trim_end_matches('…').to_owned()),
-        "{app} {running} is the newest version." => own("FilmCraft {version} is currently the newest version available.")
-            .map(|text| text.replace("FilmCraft", "{app}").replace("{version}", "{running}")),
+        "{app} {running} is the newest version." => own("Video Editor {version} is currently the newest version available.")
+            .map(|text| text.replace("Video Editor", "{app}").replace("{version}", "{running}")),
         english => Some(crate::i18n::t(english).to_owned()),
     }))
 }
@@ -143,7 +143,7 @@ pub(crate) fn update_texts() -> Vec<&'static str> {
         .iter()
         .map(|word| match word.english {
             "Check for Updates" => "Check for Updates…",
-            "{app} {running} is the newest version." => "FilmCraft {version} is currently the newest version available.",
+            "{app} {running} is the newest version." => "Video Editor {version} is currently the newest version available.",
             english => english,
         })
         .collect();
@@ -262,7 +262,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         use craft::ui::sections::{DialogRole, FooterButton};
 
         let mut still_open = true;
-        let shown = Prompt::new(tl!("FilmCraft Updates"), tl!("Update check is not supported in the web browser."))
+        let shown = Prompt::new(tl!("Video Editor Updates"), tl!("Update check is not supported in the web browser."))
             .automation_key("updates.unsupported")
             .opened(Bind::bound(&mut still_open))
             .answers([FooterButton::new(tl!("OK"), DialogRole::Accept)])

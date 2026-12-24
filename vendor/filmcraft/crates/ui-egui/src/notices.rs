@@ -109,7 +109,7 @@ mod tests {
     fn only_a_pass_that_showed_the_cards_acknowledges_the_notice() {
         let ctx = egui::Context::default();
         let drawn = Arc::new(AtomicBool::new(false));
-        let mut notice = Notice::new("FilmCraft Nightly", vec!["The previous session did not finish normally.".into()]);
+        let mut notice = Notice::new("Video Editor Nightly", vec!["The previous session did not finish normally.".into()]);
         notice.shown = Some(drawn.clone());
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &ctx);
         app.notice = Some(notice);

@@ -5,7 +5,7 @@
 # Clean-room: every entry was written from the plain meaning of the English text in everyday Hindi
 # computing and video-editing vocabulary (क्लिप, सीक्वेंस, ट्रैक, प्लेहेड, ट्रांज़िशन ...). No
 # proprietary localisation resource, string table or product UI was consulted or copied; add
-# entries the same way. Product, format and technology names (FilmCraft, ProRes, LUT, AV1 ...) keep
+# entries the same way. Product, format and technology names (Video Editor, ProRes, LUT, AV1 ...) keep
 # their English spelling. AI-assisted; the wording is shared with storytold/craft-i18n
 # (locales/hi/filmcraft.tsv, then locales/hi/common.tsv, at craft-i18n@02f59568), and the rows that
 # catalog lacked were written here the same way.
@@ -93,9 +93,9 @@
 	AV1 1920×1080, VBR 1 pass, 14 Mbps target, AAC 320 kbps	AV1 1920×1080, VBR 1 पास, 14 Mbps लक्ष्य, AAC 320 kbps
 	AV1 2160p 4K Ultra HD	AV1 2160p 4K अल्ट्रा HD
 	AV1 3840×2160, VBR 1 pass, 35 Mbps target, AAC 320 kbps	AV1 3840×2160, VBR 1 पास, 35 Mbps लक्ष्य, AAC 320 kbps
-	AV1 needs a hardware encoder; none was found on this machine, and FilmCraft has no software AV1 encoder yet.	AV1 को हार्डवेयर एन्कोडर चाहिए; इस मशीन पर कोई नहीं मिला, और FilmCraft में अभी सॉफ़्टवेयर AV1 एन्कोडर नहीं है।
+	AV1 needs a hardware encoder; none was found on this machine, and Video Editor has no software AV1 encoder yet.	AV1 को हार्डवेयर एन्कोडर चाहिए; इस मशीन पर कोई नहीं मिला, और Video Editor में अभी सॉफ़्टवेयर AV1 एन्कोडर नहीं है।
 	About	के बारे में
-	About FilmCraft	FilmCraft के बारे में
+	About Video Editor	Video Editor के बारे में
 	Accent Color	एक्सेंट रंग
 	Accessible color contrast	सुलभ रंग कंट्रास्ट
 	Action Safe Area	ऐक्शन सुरक्षित एरिया
@@ -560,7 +560,7 @@
 	Change Sequence Settings	बदलाव सीक्वेंस सेटिंग्स
 	Change the sequence to match the clip's settings?	सीक्वेंस को क्लिप की सेटिंग्स से मिलाएँ?
 	Change to Color	रंग पर बदलाव
-	Changes are copied in the background a moment after each edit. If FilmCraft quits unexpectedly, they are offered the next time it starts.	हर एडिट के थोड़ी देर बाद बदलाव पृष्ठभूमि में कॉपी होते हैं। FilmCraft अचानक बंद हो जाए तो अगली शुरुआत पर वे दिखाए जाते हैं।
+	Changes are copied in the background a moment after each edit. If Video Editor quits unexpectedly, they are offered the next time it starts.	हर एडिट के थोड़ी देर बाद बदलाव पृष्ठभूमि में कॉपी होते हैं। Video Editor अचानक बंद हो जाए तो अगली शुरुआत पर वे दिखाए जाते हैं।
 	Channel	चैनल
 	Channel Blur	चैनल ब्लर
 	Channel Format:	चैनल प्रारूप:
@@ -1246,18 +1246,18 @@
 	Film Dissolve (Legacy)	फ़िल्म डिसॉल्व (पुराना)
 	Film Emulation	फ़िल्म एम्यूलेशन
 	Film Roll	फ़िल्म रोल
-	FilmCraft Graphics Template	FilmCraft ग्राफ़िक्स टेम्पलेट
-	FilmCraft Help…	FilmCraft सहायता…
-	FilmCraft Project	FilmCraft प्रोजेक्ट
-	FilmCraft Updates	FilmCraft अपडेट
-	FilmCraft always composites in linear light	FilmCraft हमेशा कंपोज़िट इन रैखिक लाइट
-	FilmCraft hit an error	FilmCraft हिट त्रुटि
-	FilmCraft keeps the rest of the RAM free for other applications.	FilmCraft बाकी RAM अन्य ऐप्लिकेशन के लिए खाली रखता है।
-	FilmCraft on GitHub	FilmCraft चालू GitHub
-	FilmCraft on getartcraft.com	FilmCraft, getartcraft.com पर
-	FilmCraft quit unexpectedly while “{name}” had unsaved changes.	“{name}” में बिना सहेजे बदलाव थे और FilmCraft अचानक बंद हो गया।
-	FilmCraft was closed while “{name}” had unsaved changes.	“{name}” में बिना सहेजे बदलाव थे और FilmCraft बंद कर दिया गया।
-	FilmCraft {version} is currently the newest version available.	FilmCraft {version} अभी उपलब्ध सबसे नया संस्करण है।
+	Video Editor Graphics Template	Video Editor ग्राफ़िक्स टेम्पलेट
+	Video Editor Help…	Video Editor सहायता…
+	Video Editor Project	Video Editor प्रोजेक्ट
+	Video Editor Updates	Video Editor अपडेट
+	Video Editor always composites in linear light	Video Editor हमेशा कंपोज़िट इन रैखिक लाइट
+	Video Editor hit an error	Video Editor हिट त्रुटि
+	Video Editor keeps the rest of the RAM free for other applications.	Video Editor बाकी RAM अन्य ऐप्लिकेशन के लिए खाली रखता है।
+	Video Editor on GitHub	Video Editor चालू GitHub
+	Video Editor on getartcraft.com	Video Editor, getartcraft.com पर
+	Video Editor quit unexpectedly while “{name}” had unsaved changes.	“{name}” में बिना सहेजे बदलाव थे और Video Editor अचानक बंद हो गया।
+	Video Editor was closed while “{name}” had unsaved changes.	“{name}” में बिना सहेजे बदलाव थे और Video Editor बंद कर दिया गया।
+	Video Editor {version} is currently the newest version available.	Video Editor {version} अभी उपलब्ध सबसे नया संस्करण है।
 	Filter	फ़िल्टर
 	Filter Frequency	फ़िल्टर आवृत्ति
 	Filter Resonance	फ़िल्टर रेज़ोनेंस
@@ -1475,7 +1475,7 @@
 	H.264 at the sequence's frame size and rate; 0.1 bits per pixel	सीक्वेंस के फ़्रेम आकार और दर पर H.264; 0.1 बिट प्रति पिक्सेल
 	H.264 at the sequence's frame size and rate; bitrate adapts to the frame size (0.2 bits per pixel)	सीक्वेंस के फ़्रेम आकार और दर पर H.264; बिटरेट फ़्रेम आकार के अनुसार (0.2 बिट प्रति पिक्सेल)
 	H.265 (HEVC)	H.265 (HEVC)
-	H.265 (HEVC) needs a hardware encoder (NVENC on NVIDIA GPUs, VideoToolbox on macOS); none was found on this machine, and FilmCraft has no software H.265 encoder yet. Choose H.264 or ProRes instead.	H.265 (HEVC) को हार्डवेयर एन्कोडर चाहिए (NVIDIA GPU पर NVENC, macOS पर VideoToolbox); इस मशीन पर कोई नहीं मिला, और FilmCraft में अभी सॉफ़्टवेयर H.265 एन्कोडर नहीं है। इसके बजाय H.264 या ProRes चुनें।
+	H.265 (HEVC) needs a hardware encoder (NVENC on NVIDIA GPUs, VideoToolbox on macOS); none was found on this machine, and Video Editor has no software H.265 encoder yet. Choose H.264 or ProRes instead.	H.265 (HEVC) को हार्डवेयर एन्कोडर चाहिए (NVIDIA GPU पर NVENC, macOS पर VideoToolbox); इस मशीन पर कोई नहीं मिला, और Video Editor में अभी सॉफ़्टवेयर H.265 एन्कोडर नहीं है। इसके बजाय H.264 या ProRes चुनें।
 	HD Anamorphic 1080 (1.333)	HD ऐनामॉर्फिक 1080 (1.333)
 	HDR	HDR
 	HDR Graphics White (Nits)	HDR ग्राफ़िक्स सफ़ेद (निट)
@@ -1497,8 +1497,8 @@
 	Hardware (AV1 has no software encoder)	हार्डवेयर (AV1 है नहीं सॉफ़्टवेयर एन्कोडर)
 	Hardware (H.265 has no software encoder)	हार्डवेयर (H.265 है नहीं सॉफ़्टवेयर एन्कोडर)
 	Hardware decoding	हार्डवेयर डिकोडिंग
-	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API for H.264 and HEVC on Linux) for the streams it supports, and FilmCraft's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	हार्डवेयर डिकोडिंग: ऑटो समर्थित स्ट्रीम के लिए सिस्टम का वीडियो डिकोडर इस्तेमाल करता है (macOS पर VideoToolbox, Windows पर Media Foundation, Linux पर H.264 और HEVC के लिए VA-API), और बाकी के लिए या हार्डवेयर विफल होने पर FilmCraft का अपना डिकोडर। पहले से खुला मीडिया दोबारा खोले जाने तक अपना डिकोडर रखता है।
-	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API or NVDEC for H.264 and HEVC on Linux) for the streams it supports, and FilmCraft's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	हार्डवेयर डिकोडिंग: ऑटो समर्थित स्ट्रीम के लिए सिस्टम का वीडियो डिकोडर इस्तेमाल करता है (macOS पर VideoToolbox, Windows पर Media Foundation, Linux पर H.264 और HEVC के लिए VA-API या NVDEC), और बाकी के लिए या हार्डवेयर विफल होने पर FilmCraft का अपना डिकोडर। पहले से खुला मीडिया दोबारा खोले जाने तक अपना डिकोडर रखता है।
+	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API for H.264 and HEVC on Linux) for the streams it supports, and Video Editor's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	हार्डवेयर डिकोडिंग: ऑटो समर्थित स्ट्रीम के लिए सिस्टम का वीडियो डिकोडर इस्तेमाल करता है (macOS पर VideoToolbox, Windows पर Media Foundation, Linux पर H.264 और HEVC के लिए VA-API), और बाकी के लिए या हार्डवेयर विफल होने पर Video Editor का अपना डिकोडर। पहले से खुला मीडिया दोबारा खोले जाने तक अपना डिकोडर रखता है।
+	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API or NVDEC for H.264 and HEVC on Linux) for the streams it supports, and Video Editor's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	हार्डवेयर डिकोडिंग: ऑटो समर्थित स्ट्रीम के लिए सिस्टम का वीडियो डिकोडर इस्तेमाल करता है (macOS पर VideoToolbox, Windows पर Media Foundation, Linux पर H.264 और HEVC के लिए VA-API या NVDEC), और बाकी के लिए या हार्डवेयर विफल होने पर Video Editor का अपना डिकोडर। पहले से खुला मीडिया दोबारा खोले जाने तक अपना डिकोडर रखता है।
 	Head	हेड
 	Head Size	हेड आकार
 	Head and Tail	हेड और टेल
@@ -1512,7 +1512,7 @@
 	Hexagon	षट्भुज
 	Hide All Caption Tracks	छिपाएँ सभी कैप्शन ट्रैक्स
 	Hide Back Face	छिपाएँ पीछे चेहरा
-	Hide FilmCraft	FilmCraft छिपाएँ
+	Hide Video Editor	Video Editor छिपाएँ
 	Hide Others	अन्य छुपाएं
 	High	उच्च
 	High (gradient-corrected)	उच्च (ग्रेडिएंट-सुधारित)
@@ -1822,7 +1822,7 @@
 	Look LUT	देखें LUT
 	Look-Ahead Time	लुक-अहेड समय
 	Lookahead	लुकअहेड
-	Looks for a newer FilmCraft release and offers to update.	FilmCraft का नया रिलीज़ ढूँढता है और अपडेट का विकल्प देता है।
+	Looks for a newer Video Editor release and offers to update.	Video Editor का नया रिलीज़ ढूँढता है और अपडेट का विकल्प देता है।
 	Loop	लूप
 	Loop marked range	लूप मार्क किया रेंज
 	Looping GIF, 640×360 at 15 fps	लूपिंग GIF, 640×360 पर 15 fps
@@ -2172,7 +2172,7 @@
 	No matching text.	कोई मेल खाता टेक्स्ट नहीं।
 	No model credits were built into this copy.	इस प्रति में मॉडल क्रेडिट नहीं जोड़े गए।
 	No multi-camera clip at the playhead	प्लेहेड पर कोई मल्टी-कैमरा क्लिप नहीं
-	No plugins are installed. Changes will take effect the next time you start FilmCraft.	कोई प्लगइन इंस्टॉल नहीं है। बदलाव FilmCraft की अगली शुरुआत पर लगेंगे।
+	No plugins are installed. Changes will take effect the next time you start Video Editor.	कोई प्लगइन इंस्टॉल नहीं है। बदलाव Video Editor की अगली शुरुआत पर लगेंगे।
 	No presets folder: the app has no data directory	कोई प्रीसेट फ़ोल्डर नहीं: ऐप के पास डेटा डायरेक्टरी नहीं है
 	No saved colors	नहीं सहेजे गए रंग
 	No saved guide templates.	कोई सहेजा गाइड टेम्पलेट नहीं।
@@ -2196,8 +2196,8 @@
 	Normalize Mix Track…	नॉर्मलाइज़ करें मिक्स ट्रैक…
 	Not Now	नहीं अभी
 	Not matched yet	नहीं मिला अभी
-	Not supported by FilmCraft's encoders yet	नहीं समर्थित से FilmCraft एन्कोडर अभी
-	Not supported in FilmCraft yet	नहीं समर्थित इन FilmCraft अभी
+	Not supported by Video Editor's encoders yet	नहीं समर्थित से Video Editor एन्कोडर अभी
+	Not supported in Video Editor yet	नहीं समर्थित इन Video Editor अभी
 	Notch 1	नॉच 1
 	Notch 2	नॉच 2
 	Notch 3	नॉच 3
@@ -2536,7 +2536,7 @@
 	QuickTime, ProRes 4444 (4:4:4) with alpha channel, 24-bit 48 kHz PCM	QuickTime, ProRes 4444 (4:4:4) के साथ अल्फ़ा चैनल, 24-bit 48 kHz PCM
 	QuickTime, ProRes 4444 (4:4:4), 24-bit 48 kHz PCM	QuickTime, ProRes 4444 (4:4:4), 24-bit 48 kHz PCM
 	QuickTime, ProRes 4444 XQ (4:4:4), 24-bit 48 kHz PCM	QuickTime, ProRes 4444 XQ (4:4:4), 24-bit 48 kHz PCM
-	Quit FilmCraft	FilmCraft छोड़ें
+	Quit Video Editor	Video Editor छोड़ें
 	RAM reserved for other applications	RAM आरक्षित के लिए अन्य ऐप्लिकेशन
 	RGB	RGB
 	RGB Curves	RGB कर्व्स
@@ -2796,7 +2796,7 @@
 	Save color	रंग सहेजें
 	Save current settings as:	सहेजें वर्तमान सेटिंग्स के रूप में:
 	Save preset as:	सहेजें प्रीसेट के रूप में:
-	Saved as a FilmCraft graphics template (.fcgt) in your templates folder.	आपके टेम्पलेट फ़ोल्डर में FilmCraft ग्राफ़िक्स टेम्पलेट (.fcgt) के रूप में सहेजा गया।
+	Saved as a Video Editor graphics template (.fcgt) in your templates folder.	आपके टेम्पलेट फ़ोल्डर में Video Editor ग्राफ़िक्स टेम्पलेट (.fcgt) के रूप में सहेजा गया।
 	Saved preset “{name}”	सहेजे गए प्रीसेट “{name}”
 	Saved template {path}	सहेजे गए टेम्पलेट {path}
 	Saves the view, columns, sort, thumbnail and font size.	दृश्य, कॉलम, क्रम, थंबनेल और फ़ॉन्ट आकार सहेजता है।
@@ -2889,7 +2889,7 @@
 	Selection Follows Playhead	चयन प्लेहेड के साथ चले
 	Selection Order	चयन क्रम
 	Selection Tool	चयन टूल
-	Selection as FilmCraft Project…	चयन के रूप में FilmCraft प्रोजेक्ट…
+	Selection as Video Editor Project…	चयन के रूप में Video Editor प्रोजेक्ट…
 	Selection…	चयन…
 	Semi-tones	सेमीटोन
 	Send Backward	पीछे भेजें
@@ -3014,7 +3014,7 @@
 	Show/Hide Tracks…	ट्रैक्स दिखाएँ/छिपाएँ…
 	Show:	दिखाएँ:
 	Shows a report on this computer.	इस कंप्यूटर की रिपोर्ट दिखाता है।
-	Shows the version, community links and credits in a FilmCraft window.	FilmCraft विंडो में संस्करण, समुदाय लिंक और क्रेडिट दिखाता है।
+	Shows the version, community links and credits in a Video Editor window.	Video Editor विंडो में संस्करण, समुदाय लिंक और क्रेडिट दिखाता है।
 	Shrink	छोटा करें
 	Shutter Angle	शटर कोण
 	Shuttle Left	शटल बाएँ
@@ -3307,7 +3307,7 @@
 	The control server is disabled: FILMCRAFT_CONTROL_TOKEN must contain 64 random hex characters (see docs/control-protocol.md)	कंट्रोल सर्वर बंद है: FILMCRAFT_CONTROL_TOKEN में 64 यादृच्छिक हेक्स वर्ण होने चाहिए (docs/control-protocol.md देखें)
 	The default graphics are used from the next start.	अगली शुरुआत से डिफ़ॉल्ट ग्राफ़िक्स इस्तेमाल होंगे।
 	The language changed but could not be saved: {e}	भाषा बदली पर सहेजी नहीं जा सकी: {e}
-	The media cache holds render previews of unsaved projects and other files FilmCraft can recreate. Deleting them is always safe; FilmCraft rebuilds them as needed.	मीडिया कैश में बिना सहेजे प्रोजेक्ट के रेंडर प्रीव्यू और अन्य फ़ाइलें हैं जिन्हें FilmCraft फिर बना सकता है। उन्हें हटाना हमेशा सुरक्षित है; ज़रूरत पर FilmCraft उन्हें फिर बनाता है।
+	The media cache holds render previews of unsaved projects and other files Video Editor can recreate. Deleting them is always safe; Video Editor rebuilds them as needed.	मीडिया कैश में बिना सहेजे प्रोजेक्ट के रेंडर प्रीव्यू और अन्य फ़ाइलें हैं जिन्हें Video Editor फिर बना सकता है। उन्हें हटाना हमेशा सुरक्षित है; ज़रूरत पर Video Editor उन्हें फिर बनाता है।
 	The project had not been saved yet.	प्रोजेक्ट अभी तक सहेजा नहीं गया था।
 	The selected clips have different audio types. Assign one type to edit them together.	चुनी क्लिप के ऑडियो प्रकार अलग हैं। साथ एडिट करने के लिए एक प्रकार दें।
 	The sequence has no caption track.	सीक्वेंस में कोई कैप्शन ट्रैक नहीं है।

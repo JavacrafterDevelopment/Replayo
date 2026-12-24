@@ -581,7 +581,7 @@ fn report_surround71(project: &shared::Project, report: &mut crate::Report) {
     if tracks > 0 {
         report.push_n(
             crate::Level::Warning,
-            "FilmCraft has no 7.1 audio track: a 7.1 track was imported as a stereo track.",
+            "Video Editor has no 7.1 audio track: a 7.1 track was imported as a stereo track.",
             u32::try_from(tracks).unwrap_or(u32::MAX),
         );
     }
@@ -1095,7 +1095,7 @@ fn warn_mono_convolution_reverb(project: &film::Project, seq: film::ItemId, repo
         })
     });
     if mono {
-        report.warn("A Convolution Reverb in this project sums its input to mono. This format cannot keep that: the file's reader keeps the channels apart. Use a FilmCraft project or OTIO to retain the mono sum.");
+        report.warn("A Convolution Reverb in this project sums its input to mono. This format cannot keep that: the file's reader keeps the channels apart. Use a Video Editor project or OTIO to retain the mono sum.");
     }
 }
 
@@ -1110,7 +1110,7 @@ fn warn_saved_convolution_room_size(project: &film::Project, seq: film::ItemId, 
         })
     });
     if legacy {
-        report.warn("A saved Convolution Reverb changes the timing of its reflections with Room Size. This format will use the setting for decay. Use a FilmCraft project or OTIO to keep the original timing.");
+        report.warn("A saved Convolution Reverb changes the timing of its reflections with Room Size. This format will use the setting for decay. Use a Video Editor project or OTIO to keep the original timing.");
     }
 }
 
@@ -1120,7 +1120,7 @@ fn warn_saved_light_leaks(project: &film::Project, seq: film::ItemId, report: &m
         .filter_map(|id| project.sequence(id))
         .any(|q| q.all_tracks().flat_map(|t| &t.items).flat_map(|it| &it.effects).any(|e| e.effect == "light_leaks" && !e.uses_light_leak_washes()));
     if legacy {
-        report.warn("A saved Light Leaks effect will look different when this file is opened. Use a FilmCraft project or OTIO to keep its original look.");
+        report.warn("A saved Light Leaks effect will look different when this file is opened. Use a Video Editor project or OTIO to keep its original look.");
     }
 }
 
@@ -1134,7 +1134,7 @@ fn warn_saved_fft_curves(project: &film::Project, seq: film::ItemId, report: &mu
         })
     });
     if legacy {
-        report.warn("A saved FFT Filter curve may change when this file is opened. Use a FilmCraft project or OTIO to keep its original sound.");
+        report.warn("A saved FFT Filter curve may change when this file is opened. Use a Video Editor project or OTIO to keep its original sound.");
     }
 }
 
@@ -1493,7 +1493,14 @@ fn write_fcpxml_with_toggles(
             }
         }
     }
-    craft_timeline::fcpxml::export_with_report_limit(&project, seq, opts, report, limit)
+    let text = craft_timeline::fcpxml::export_with_report_limit(&project, seq, opts, report, limit);
+    // the shared writer words this note with the editor's former name
+    for entry in &mut report.entries {
+        if let Some(note) = entry.message.strip_suffix("(FilmCraft-specific)") {
+            entry.message = format!("{note}(Video Editor-specific)");
+        }
+    }
+    text
 }
 
 pub(crate) fn import_fcpxml(text: &str, opts: &crate::ImportOptions, report: &mut crate::Report) -> crate::Result<crate::Imported> {
@@ -1552,7 +1559,7 @@ fn warn_lens_export_loss(project: &film::Project, seq: film::ItemId, fcpxml: boo
     if picture > 0 {
         report.push_n(
             crate::Level::Warning,
-            "A Lens Distortion saved before FilmCraft matched the reference keeps its values in this file, but a file read back bends and decentres by the reference model: the picture differs.",
+            "A Lens Distortion saved before Video Editor matched the reference keeps its values in this file, but a file read back bends and decentres by the reference model: the picture differs.",
             picture,
         );
     }

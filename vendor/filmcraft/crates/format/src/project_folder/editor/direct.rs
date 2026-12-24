@@ -66,7 +66,7 @@ pub(super) fn read(
     if header.len() as u64 + keys.saturating_sub(1) + payload_bytes > MAX_PROJECT_BYTES {
         return Err(invalid("assembled project too large"));
     }
-    let (env, version) = craft_fcproj_format::decode::<Project>(&header).map_err(invalid)?;
+    let (env, version) = craft_fcproj_format::decode::<Project>(&header).map_err(|e| invalid(crate::error_text(&e)))?;
     let mut loaded = crate::loaded(env, version);
     read_items(folder, &jobs, &mut loaded.project.items, unavailable)?;
     crate::validate_loaded(loaded).map_err(invalid)

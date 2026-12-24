@@ -142,7 +142,7 @@ fn compat_presets_map_other_editors() {
     assert_eq!(s.shortcuts.primary("sequence.lift"), Some(norm("Z")));
     assert_eq!(s.shortcuts.for_command("markers.markIn").len(), 2, "I and E");
     assert!(s.execute("shortcuts.loadPreset", json!({"name": "Nope"})).is_err());
-    s.execute("shortcuts.loadPreset", json!({"name": "FilmCraft Default"})).unwrap();
+    s.execute("shortcuts.loadPreset", json!({"name": "Video Editor Default"})).unwrap();
     assert_eq!(s.shortcuts.primary("source.insert"), Some(norm(",")));
 }
 
@@ -172,7 +172,7 @@ fn edit_preset_switches_tools_and_source_edits_and_preserves_other_panels() {
         }
         assert_eq!(deletes(&s), original);
         assert_eq!(runs(&s.shortcuts, "Shift+Delete", Some("Timeline"), platform).as_deref(), Some("edit.rippleDelete"));
-        s.execute("shortcuts.loadPreset", json!({"name":"FilmCraft Default"})).unwrap();
+        s.execute("shortcuts.loadPreset", json!({"name":"Video Editor Default"})).unwrap();
         assert_eq!(runs(&s.shortcuts, ",", Some("Timeline"), platform).as_deref(), Some("source.insert"));
         assert_eq!(runs(&s.shortcuts, "Delete", Some("Timeline"), platform).as_deref(), Some("edit.clear"));
     }
@@ -255,14 +255,14 @@ fn custom_presets_persist_export_and_import() {
     let p = s.execute("shortcuts.presets", json!({})).unwrap();
     assert_eq!(p["active"], json!("My Keys"));
     assert!(p["custom"].as_array().unwrap().contains(&json!("My Keys")), "{p}");
-    assert!(s.execute("shortcuts.savePreset", json!({"name": "FilmCraft Default"})).is_err());
+    assert!(s.execute("shortcuts.savePreset", json!({"name": "Video Editor Default"})).is_err());
     // the sets survive a restart
     let mut t = Shortcuts::new();
     t.set_dir(&dir);
     assert_eq!(t.edit().1.active(), "My Keys");
     assert_eq!(t.primary("sequence.addEdit"), Some(norm("Cmd+Shift+B")));
     // switch away and back
-    s.execute("shortcuts.loadPreset", json!({"name": "FilmCraft Default"})).unwrap();
+    s.execute("shortcuts.loadPreset", json!({"name": "Video Editor Default"})).unwrap();
     assert_eq!(s.shortcuts.primary("sequence.addEdit"), Some(norm("Cmd+K")));
     s.execute("shortcuts.loadPreset", json!({"name": "My Keys"})).unwrap();
     assert_eq!(s.shortcuts.primary("sequence.addEdit"), Some(norm("Cmd+Shift+B")));
@@ -284,25 +284,25 @@ fn custom_presets_persist_export_and_import() {
     assert_eq!(s.shortcuts.primary("sequence.addEdit"), Some(norm("Cmd+Alt+K")));
     assert!(s.shortcuts.for_command("edit.redo").is_empty(), "a command the file does not list has no key");
     s.execute("shortcuts.deletePreset", json!({"name": "My Keys"})).unwrap();
-    assert!(s.execute("shortcuts.deletePreset", json!({"name": "FilmCraft Default"})).is_err());
+    assert!(s.execute("shortcuts.deletePreset", json!({"name": "Video Editor Default"})).is_err());
     // editing a built-in set kept the edits as a copy of it ("(Edited)"); only the deleted set is gone
     let custom = s.execute("shortcuts.presets", json!({})).unwrap()["custom"].clone();
     assert!(custom.as_array().unwrap().contains(&json!("From Windows")), "{custom}");
     assert!(!custom.as_array().unwrap().contains(&json!("My Keys")), "{custom}");
     // #2489: a built-in set's file imported again is listed, under a name of its own
-    let builtin = dir.join("FilmCraft Default.json");
+    let builtin = dir.join("Video Editor Default.json");
     std::fs::write(
         &builtin,
-        serde_json::to_vec(&json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "FilmCraft Default", "bindings": []})).unwrap(),
+        serde_json::to_vec(&json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "Video Editor Default", "bindings": []})).unwrap(),
     )
     .unwrap();
     let r = s.execute("shortcuts.import", json!({"path": builtin.to_string_lossy()})).unwrap();
-    assert_eq!(r["name"], json!("FilmCraft Default (Imported)"));
+    assert_eq!(r["name"], json!("Video Editor Default (Imported)"));
     let presets = s.execute("shortcuts.presets", json!({})).unwrap();
-    assert_eq!(presets["active"], json!("FilmCraft Default (Imported)"));
-    assert!(presets["custom"].as_array().unwrap().contains(&json!("FilmCraft Default (Imported)")), "{presets}");
+    assert_eq!(presets["active"], json!("Video Editor Default (Imported)"));
+    assert!(presets["custom"].as_array().unwrap().contains(&json!("Video Editor Default (Imported)")), "{presets}");
     // the saved-set text of an export imports again under no built-in name
-    s.execute("shortcuts.loadPreset", json!({"name": "FilmCraft Default"})).unwrap();
+    s.execute("shortcuts.loadPreset", json!({"name": "Video Editor Default"})).unwrap();
     let again = dir.join("again.json");
     s.execute("shortcuts.export", json!({"path": again.to_string_lossy()})).unwrap();
     let name = s.execute("shortcuts.import", json!({"path": again.to_string_lossy()})).unwrap()["name"].as_str().unwrap().to_string();
@@ -331,7 +331,7 @@ fn files_of_earlier_versions_migrate_once_and_stay() {
     let write = |name: &str, v: serde_json::Value| std::fs::write(folder.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
     write(
         "active.json",
-        json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "FilmCraft Default", "modified": true,
+        json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "Video Editor Default", "modified": true,
             "bindings": [{"command": "edit.undo", "keys": "Cmd+Alt+Z"}]}),
     );
     write(
@@ -352,6 +352,27 @@ fn files_of_earlier_versions_migrate_once_and_stay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The copy an edit of the default set made is named after the set's present name, stays in use and keeps its keys.
+#[test]
+fn copies_of_the_default_set_take_its_present_name() {
+    let dir = temp_dir("former-default");
+    let folder = dir.join("Keyboard Shortcuts");
+    std::fs::create_dir_all(&folder).unwrap();
+    let saved = json!({"version": 1, "active": "FilmCraft Default (Edited)", "sets": [
+        {"name": "FilmCraft Default (Edited)", "overrides": {"edit.undo": ["Cmd+Alt+Z"]}}, {"name": "Mine", "overrides": {}}]});
+    std::fs::write(folder.join("profiles.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut s = Session::default();
+    s.shortcuts.set_dir(&dir);
+    with_ui_commands(&mut s);
+    assert_eq!(s.shortcuts.primary("edit.undo"), Some(norm("Cmd+Alt+Z")));
+    let presets = s.execute("shortcuts.presets", json!({})).unwrap();
+    assert_eq!(presets["active"], json!("Video Editor Default (Edited)"), "{presets}");
+    assert!(presets["custom"].as_array().unwrap().contains(&json!("Mine")), "{presets}");
+    assert!(!presets.to_string().contains("FilmCraft"), "{presets}");
+    assert!(!std::fs::read_to_string(folder.join("profiles.json")).unwrap().contains("FilmCraft"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A start that stops before the frontend registers its commands writes nothing, so the next start
 /// migrates again and keeps the key of a frontend command (`playback.toggle`) the first pass could
 /// not convert yet.
@@ -360,7 +381,7 @@ fn an_interrupted_migration_is_retried_from_the_old_files() {
     let dir = temp_dir("legacy-retry");
     let folder = dir.join("Keyboard Shortcuts");
     std::fs::create_dir_all(&folder).unwrap();
-    let active = json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "FilmCraft Default", "modified": true,
+    let active = json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "Video Editor Default", "modified": true,
         "bindings": [{"command": "playback.toggle", "keys": "Cmd+Alt+P"}, {"command": "edit.undo", "keys": "Cmd+Z"}]});
     std::fs::write(folder.join("active.json"), serde_json::to_vec(&active).unwrap()).unwrap();
     let mut first = Session::default();
@@ -403,7 +424,7 @@ fn an_unreadable_profile_file_is_not_migrated_over() {
     let dir = temp_dir("legacy-unreadable");
     let folder = dir.join("Keyboard Shortcuts");
     std::fs::create_dir_all(&folder).unwrap();
-    let active = json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "FilmCraft Default", "modified": true,
+    let active = json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "Video Editor Default", "modified": true,
         "bindings": [{"command": "edit.undo", "keys": "Cmd+Alt+Z"}]});
     std::fs::write(folder.join("active.json"), serde_json::to_vec(&active).unwrap()).unwrap();
     // a read that fails, and not because the file is missing
@@ -717,7 +738,7 @@ fn old_files_leave_ctrl_m_to_export_off_macos() {
         let dir = temp_dir(&format!("ctrl-m-{platform:?}"));
         let folder = dir.join("Keyboard Shortcuts");
         std::fs::create_dir_all(&folder).unwrap();
-        let active = json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "FilmCraft Default", "modified": true, "bindings": [
+        let active = json!({"format": "filmcraft-keyboard-shortcuts", "version": 1, "name": "Video Editor Default", "modified": true, "bindings": [
             {"command": "markers.addRangeInOut", "keys": "Ctrl+M"}, {"command": "markers.addRangeInOut", "keys": "Cmd+Alt+F9"}, {"command": "mode.export", "keys": "Cmd+M"},
             {"command": "markers.addRange", "keys": "Ctrl+Shift+M"}, {"command": "markers.goPrev", "keys": "Cmd+Shift+M"},
             {"command": "edit.undo", "keys": "Cmd+Alt+Z"}]});

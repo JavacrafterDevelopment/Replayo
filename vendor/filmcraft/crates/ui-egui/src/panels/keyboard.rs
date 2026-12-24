@@ -135,8 +135,8 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("mixer.showHideTracks", "Show/Hide Tracks…", [], None),
     uic!("mixer.meterInputOnly", "Meter Input(s) Only", [], None),
     uic!("graphics.beginTextEditing", "Begin Text Editing for a Graphic Layer", [], Some("Cmd+Alt+'")),
-    uic!("help.filmcraftHelp", "FilmCraft Help…", ["Help"], Some("F1")),
-    uic!("app.quit", "Quit FilmCraft", [], Some("Cmd+Q")),
+    uic!("help.filmcraftHelp", "Video Editor Help…", ["Help"], Some("F1")),
+    uic!("app.quit", "Quit Video Editor", [], Some("Cmd+Q")),
     // Last: on a key two commands share, the first one listed runs. A shortcut set saved while Ctrl+` was Toggle Full
     // Screen's may have given the key to another command, which keeps it.
     uic!("view.fullScreenProgram", "Full Screen Program Monitor", ["View"], Some("Ctrl+`")),
