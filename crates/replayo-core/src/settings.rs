@@ -71,6 +71,8 @@ pub struct CaptureSettings {
     pub video_bitrate_mbps: u32,
     /// Encode with the graphics card where that works, which leaves the processor to the game.
     pub graphics_encoder: bool,
+    /// Keep the replay buffer in memory instead of in temporary files. Uses more RAM.
+    pub buffer_in_memory: bool,
     /// Instant replay buffer window length in seconds. Defaults to 30 seconds.
     pub clip_duration_secs: u32,
     /// Global hotkey for saving the instant replay clip (e.g., "F8", "Ctrl+F+Z").
@@ -100,6 +102,7 @@ impl Default for CaptureSettings {
             fps: 60,
             video_bitrate_mbps: 24,
             graphics_encoder: true,
+            buffer_in_memory: false,
             clip_duration_secs: 30,
             clip_hotkey: "F8".into(),
             record_hotkey: "F9".into(),
@@ -111,6 +114,18 @@ impl Default for CaptureSettings {
             clip_sound_feedback: true,
             clip_overlay: true,
         }
+    }
+}
+
+impl CaptureSettings {
+    /// About how many megabytes a full replay buffer with these settings holds: the video at its
+    /// bitrate and four stereo sound tracks. With [`Self::buffer_in_memory`] all of it is RAM.
+    pub fn buffer_memory_mb(&self) -> u32 {
+        const SOUND_BYTES_A_SECOND: u64 = 4 * 48_000 * 2 * 2;
+        // Old video goes a keyframe group at a time, so a little more than the clip is kept.
+        let secs = u64::from(self.clip_duration_secs) + 3;
+        let video = u64::from(self.video_bitrate_mbps) * 1_000_000 / 8;
+        ((video + SOUND_BYTES_A_SECOND) * secs).div_ceil(1 << 20) as u32
     }
 }
 
@@ -474,6 +489,15 @@ mod tests {
         assert!(settings.audio.separate_discord_audio);
         assert!(settings.audio.separate_other_audio);
         assert!(settings.audio.capture_microphone);
+    }
+
+    #[test]
+    fn the_buffer_is_on_disk_unless_asked_and_its_size_is_known() {
+        let capture = CaptureSettings::default();
+        assert!(!capture.buffer_in_memory);
+        assert_eq!(capture.buffer_memory_mb(), 119);
+        let large = CaptureSettings { video_bitrate_mbps: 80, clip_duration_secs: 180, ..capture };
+        assert_eq!(large.buffer_memory_mb(), 1880);
     }
 
     #[test]
