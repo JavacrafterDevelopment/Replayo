@@ -889,7 +889,8 @@ mod tests {
         for theme in [STUDIO, PRO] {
             let color = tokens(theme, Mode::Dark).color;
             for c in [color.accent.solid, color.accent.soft, color.accent.text, color.line.focus, color.surface.panel, color.surface.background] {
-                assert!(c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) <= 8, "{theme}: {c:?} has a tint");
+                let [r, g, b, _] = c.0;
+                assert!(r.max(g).max(b) - r.min(g).min(b) <= 8, "{theme}: {c:?} has a tint");
             }
             assert_eq!(color.line.focus, DARK_FOCUS, "{theme}");
         }
