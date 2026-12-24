@@ -1,12 +1,16 @@
 //! Encodes captured frames on a thread of its own, so that a slow picture does not delay the
 //! capture of the next one.
 
+use std::fmt;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use replayo_core::mp4_mux::EncodedVideoPacket;
+
 use crate::ring::ReplayRingBuffer;
+use crate::stats::{Repeating, stats};
 use crate::thread_priority;
 use crate::video_capture::{
     BgraFrame, BgraScaler, HardwareEncoderFactory, VideoEncoder, blank_yuv, create_h264_encoder,
@@ -23,6 +27,13 @@ pub struct VideoFormat {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+}
+
+impl fmt::Display for VideoFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { width, height, fps, bitrate_kbps } = self;
+        write!(f, "{width}x{height} at {fps} frames a second, {bitrate_kbps} kbit/s")
+    }
 }
 
 impl VideoFormat {
@@ -111,6 +122,8 @@ struct Worker<'a> {
     /// The frame the scaler holds. An unchanged screen is not converted again.
     converted: Option<(Arc<BgraFrame>, u32, u32)>,
     last_thumb: Option<Instant>,
+    /// Why nothing can be encoded.
+    trouble: Repeating,
 }
 
 fn run(queue: &Receiver<Job>, shared: &Mutex<SharedState>, ring: &Mutex<ReplayRingBuffer>) {
@@ -122,20 +135,45 @@ fn run(queue: &Receiver<Job>, shared: &Mutex<SharedState>, ring: &Mutex<ReplayRi
         scaler: BgraScaler::default(),
         converted: None,
         last_thumb: None,
+        trouble: Repeating::default(),
     };
     while let Ok(job) = queue.recv() {
         match job {
             Job::Frame(job) => worker.encode(&job),
             Job::Pause => {
-                worker.open = None;
+                worker.close("capture is paused");
                 worker.converted = None;
             }
         }
     }
+    worker.close("capture has ended");
 }
 
 impl Worker<'_> {
-    fn report_error(&self, err: String) {
+    fn close(&mut self, why: &str) {
+        if let Some(open) = self.open.take() {
+            let name = open.encoder.backend_name();
+            log::info!("Closing the video encoder {name}: {why}");
+            drop(open);
+            log::debug!("The video encoder {name} is closed");
+        }
+        stats().video().encoder.clear();
+    }
+
+    /// Why the open encoder does not fit `job`.
+    fn misfit(open: &OpenEncoder, job: &FrameJob) -> &'static str {
+        match (open.format == job.format, job.hardware.is_some()) {
+            (false, _) => "the size, frame rate or bitrate has changed",
+            (true, true) => "the graphics card's encoder can be used now",
+            (true, false) => "the graphics card's encoder may not be used any more",
+        }
+    }
+
+    fn report_error(&mut self, err: String) {
+        stats().video().encode_errors += 1;
+        if let Some(err) = self.trouble.problem(&err) {
+            log::error!("No video encoder could be opened: {err}");
+        }
         if let Ok(mut st) = self.shared.lock() {
             st.last_error = Some(err);
         }
@@ -155,10 +193,26 @@ impl Worker<'_> {
         {
             return Ok(());
         }
-        self.open = None;
+        if let Some(open) = &self.open {
+            self.close(Self::misfit(open, job));
+        }
+        let started = Instant::now();
+        // While encoders fail, one is opened for every picture.
+        let quiet = self.trouble.is_open();
+        if !quiet {
+            log::info!(
+                "Opening a video encoder for {}, {} the graphics card's",
+                job.format,
+                if hardware { "first trying" } else { "without" }
+            );
+        }
         let VideoFormat { width, height, fps, bitrate_kbps } = job.format;
         let encoder = create_h264_encoder(width, height, fps, bitrate_kbps, job.hardware)?;
         let backend = encoder.backend_name().to_owned();
+        if !quiet {
+            log::info!("Video encoder {backend} opened in {} ms", started.elapsed().as_millis());
+        }
+        stats().video().encoder = format!("{backend}, {}", job.format);
         if let Ok(mut ring) = self.ring.lock() {
             ring.reconfigure_video(width, height, fps);
             ring.clear_video();
@@ -188,7 +242,9 @@ impl Worker<'_> {
         if !known {
             // Let go of the old frame first, so capture can use its buffer again.
             self.converted = None;
+            let started = Instant::now();
             self.scaler.convert(&frame.data, frame.width, frame.height, w, h);
+            stats().video().converting.add(started.elapsed());
             self.converted = Some((Arc::clone(frame), w, h));
         }
     }
@@ -207,15 +263,28 @@ impl Worker<'_> {
         };
         let ticks = 90_000 / format.fps.max(1);
         let pts = (job.slot - open.first_slot) as i64 * i64::from(ticks);
+        let started = Instant::now();
         let encoded = if job.frame.is_some() {
             open.encoder.encode_yuv(self.scaler.planes(), pts, ticks)
         } else {
             open.encoder.encode_yuv(&blank_yuv(format.width, format.height), pts, ticks)
         };
         let packets = match encoded {
-            Ok(packets) => packets,
+            Ok(packets) => {
+                if self.trouble.solved() {
+                    log::info!("{} encodes again", open.encoder.backend_name());
+                }
+                count(&packets, started.elapsed());
+                packets
+            }
             Err(err) => {
-                log::warn!("Video encode failed ({err}); resetting encoder");
+                stats().video().encode_errors += 1;
+                if let Some(err) = self.trouble.problem(&err) {
+                    log::error!(
+                        "{} could not encode a picture ({err}); opening an encoder again",
+                        open.encoder.backend_name()
+                    );
+                }
                 if open.hardware {
                     give_up_hardware_encoder(&err);
                 }
@@ -272,5 +341,15 @@ impl Worker<'_> {
             STRIP_THUMB_H,
         );
         Some(rgba.into())
+    }
+}
+
+fn count(packets: &[EncodedVideoPacket], took: Duration) {
+    let mut counts = stats().video();
+    counts.encoding.add(took);
+    for packet in packets {
+        counts.pictures += 1;
+        counts.keyframes += u64::from(packet.keyframe);
+        counts.bytes += packet.avcc_data.len() as u64;
     }
 }

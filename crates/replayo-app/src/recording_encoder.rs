@@ -58,17 +58,25 @@ pub fn turn_off_after_crash(settings: &mut ReplayoSettings) -> Option<String> {
 pub fn offer(settings: &ReplayoSettings) {
     static TRIAL: Once = Once::new();
     if !settings.capture.graphics_encoder {
+        if !TRIAL.is_completed() {
+            log::info!("Recording with the processor: the graphics card's encoder is off in Settings");
+        }
         return;
     }
     TRIAL.call_once(|| {
         let spawned = thread::Builder::new()
             .name("replayo-encoder-trial".to_owned())
-            .spawn(|| match try_in_child() {
-                Ok(()) => {
-                    log::info!("The graphics card can record");
-                    offer_hardware_encoder(open);
+            .spawn(|| {
+                let started = Instant::now();
+                let result = try_in_child();
+                log::info!("Trying the graphics card's encoder took {} ms", started.elapsed().as_millis());
+                match result {
+                    Ok(()) => {
+                        log::info!("The graphics card can record");
+                        offer_hardware_encoder(open);
+                    }
+                    Err(why) => log::warn!("Recording with the processor: {why}"),
                 }
-                Err(why) => log::info!("Recording with the processor: {why}"),
             });
         if let Err(err) = spawned {
             log::warn!("The graphics card's encoder was not tried: {err}");
@@ -82,9 +90,12 @@ pub fn on_exit() {
 }
 
 fn try_in_child() -> Result<(), String> {
-    let process = CheckingProcess::start(&[CHILD_ARG]).map_err(|e| e.to_string())?;
+    let mut process = CheckingProcess::start(&[CHILD_ARG]).map_err(|e| e.to_string())?;
     let answer = process.lines.recv_timeout(ANSWER_TIMEOUT).ok();
-    read_answer(answer.as_deref())
+    read_answer(answer.as_deref()).map_err(|why| match answer {
+        Some(_) => why,
+        None => format!("{why}; {}", process.ending()),
+    })
 }
 
 fn read_answer(line: Option<&str>) -> Result<(), String> {
@@ -108,13 +119,20 @@ pub fn answer_trial() {
 
 /// Encodes a moment of black and checks that a playable stream comes out.
 fn try_out<E: CardEncoder>(recorder: &mut CardRecorder<E>, fps: u32) -> Result<(), String> {
+    let started = Instant::now();
     let picture = blank_yuv(recorder.size.0, recorder.size.1);
     let ticks = 90_000 / fps;
     let mut packets = Vec::new();
     for frame in 0..TRIAL_FRAMES {
         packets.extend(recorder.encode_yuv(&picture, frame * i64::from(ticks), ticks)?);
     }
+    let early = packets.len();
     packets.extend(recorder.flush(ticks));
+    log::info!(
+        "The trial made {} pictures of {TRIAL_FRAMES} in {} ms, {early} of them before the end",
+        packets.len(),
+        started.elapsed().as_millis()
+    );
     let (sps, pps) = recorder.sps_pps();
     let in_order = packets.iter().map(|p| p.pts_ticks).eq((0..TRIAL_FRAMES).map(|f| f * i64::from(ticks)));
     if !in_order || !packets[0].keyframe || sps.is_empty() || pps.is_empty() {
@@ -217,6 +235,7 @@ impl<E: CardEncoder> VideoEncoder for CardRecorder<E> {
             .map_err(|_| "a picture from before the start".to_owned())?;
         let packets = self.card.encode(yuv, index)?;
         if self.starting.as_ref().is_some_and(|(_, since)| since.elapsed() >= SETTLE) {
+            log::info!("The graphics card's encoder has worked for {} s", SETTLE.as_secs());
             self.starting = None;
         }
         Ok(in_ticks(packets, duration_ticks))

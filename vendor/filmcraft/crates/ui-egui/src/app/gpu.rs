@@ -10,6 +10,7 @@ pub struct PreparedGpu {
 }
 
 /// Why there is no GPU compositor.
+#[derive(Debug)]
 pub enum GpuUnavailable {
     /// The adapter does not suit it (why).
     Unsupported(String),

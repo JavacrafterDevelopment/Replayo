@@ -31,7 +31,7 @@ pub fn hardware_encoder() -> Option<HardwareEncoderFactory> {
 
 /// Stops using the hardware encoder for the rest of this run.
 pub fn give_up_hardware_encoder(why: &str) {
-    log::warn!("Hardware video encoder failed ({why}); the processor encodes from now on");
+    log::error!("The graphics card's encoder failed ({why}); the processor encodes from now on");
     HARDWARE_ENCODER_FAILED.store(true, Ordering::Relaxed);
 }
 
@@ -332,10 +332,7 @@ pub fn create_h264_encoder(
 ) -> Result<Box<dyn VideoEncoder>, String> {
     if let Some(open) = hardware {
         match open(width, height, fps, bitrate_kbps) {
-            Ok(enc) => {
-                log::info!("Video encoder active: {} ({width}x{height}@{fps})", enc.backend_name());
-                return Ok(enc);
-            }
+            Ok(enc) => return Ok(enc),
             Err(err) => give_up_hardware_encoder(&err),
         }
     }
@@ -344,10 +341,7 @@ pub fn create_h264_encoder(
         static MF_FAILED: AtomicBool = AtomicBool::new(false);
         if !MF_FAILED.load(Ordering::Relaxed) {
             match win::MfH264Encoder::new(width, height, fps, bitrate_kbps) {
-                Ok(enc) => {
-                    log::info!("Video encoder active: Media Foundation H264 ({width}x{height}@{fps})");
-                    return Ok(Box::new(enc));
-                }
+                Ok(enc) => return Ok(Box::new(enc)),
                 Err(err) => {
                     log::warn!("Media Foundation H264 unavailable ({err}); falling back to craft-h264");
                     MF_FAILED.store(true, Ordering::Relaxed);
@@ -359,7 +353,6 @@ pub fn create_h264_encoder(
     let _ = (&AtomicBool::new(false), Ordering::Relaxed);
 
     let enc = CraftH264Encoder::new(width, height, fps, bitrate_kbps)?;
-    log::info!("Video encoder active: craft-h264 ({width}x{height}@{fps})");
     Ok(Box::new(enc))
 }
 
@@ -418,7 +411,7 @@ mod win {
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
     use windows::Win32::Foundation::{HMODULE, HWND, RECT, RPC_E_CHANGED_MODE};
@@ -430,8 +423,8 @@ mod win {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Dxgi::{
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-        IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+        IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
@@ -445,7 +438,7 @@ mod win {
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
         MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
         MFTEnumEx, eAVEncH264VProfile_Base, eAVEncH264VProfile_High, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -455,9 +448,10 @@ mod win {
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    use windows::core::{HRESULT, Interface};
+    use windows::core::{HRESULT, Interface, PWSTR};
 
     use super::{BgraFrame, VideoEncoder, YuvPlanes};
+    use crate::stats::{Repeating, stats};
 
     pub fn monitor_dimensions(target_hwnd: Option<isize>) -> (u32, u32) {
         let rect = target_monitor_rect(target_hwnd);
@@ -513,6 +507,8 @@ mod win {
         spare: Vec<Arc<BgraFrame>>,
         active_monitor: isize,
         dxgi_broken_until_retry: u32,
+        /// Why the fast way to capture does not work.
+        trouble: Repeating,
     }
 
     struct Staging {
@@ -529,6 +525,7 @@ mod win {
             let mon = target_monitor(target_hwnd);
             let mon_id = mon.0 as isize;
             if mon_id != self.active_monitor {
+                log::debug!("The screen to capture has changed");
                 self.dupl = None;
             }
             self.active_monitor = mon_id;
@@ -538,9 +535,13 @@ mod win {
 
             if self.dxgi_broken_until_retry == 0 {
                 if let Err(err) = self.start_dxgi(mon, wait) {
-                    log::debug!("DXGI capture unavailable/reset ({err}); using GDI fallback");
                     self.dupl = None;
                     self.dxgi_broken_until_retry = RETRY_AFTER;
+                    if let Some(err) = self.trouble.problem(&err) {
+                        log::warn!("Fast screen capture stopped, using the slow way for now: {err}");
+                    }
+                } else if self.trouble.solved() {
+                    log::info!("Fast screen capture works again");
                 }
             } else {
                 self.dxgi_broken_until_retry -= 1;
@@ -548,7 +549,12 @@ mod win {
             let gdi = if self.dxgi_broken_until_retry == 0 {
                 Ok(())
             } else {
-                capture_gdi(target_hwnd).map(|f| self.gdi_frame = Some(Arc::new(f)))
+                let started = Instant::now();
+                let frame = capture_gdi(target_hwnd);
+                let mut counts = stats().video();
+                counts.slow_copies += 1;
+                counts.reading.add(started.elapsed());
+                frame.map(|f| self.gdi_frame = Some(Arc::new(f)))
             };
 
             let earlier = match earlier_copy {
@@ -596,6 +602,7 @@ mod win {
                     // SAFETY: Valid `IDXGIDevice`; 7 is the highest relative priority.
                     let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
                 }
+                log::debug!("Direct3D device for screen capture created");
                 self.device = dev;
                 self.ctx = ctx;
             }
@@ -636,6 +643,7 @@ mod win {
             // SAFETY: Valid `IDXGIOutput1` and D3D11 device.
             let dupl = unsafe { output1.DuplicateOutput(device) }
                 .map_err(|e| format!("DuplicateOutput: {e}"))?;
+            log_duplication(&adapter, &output, mon, &dupl);
             self.dupl = Some(dupl);
             Ok(())
         }
@@ -650,8 +658,11 @@ mod win {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
             let wait_ms = if first { 100 } else { wait.as_millis() as u32 };
+            let started = Instant::now();
             // SAFETY: Valid `IDXGIOutputDuplication`.
-            if let Err(err) = unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut res) } {
+            let acquired = unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut res) };
+            stats().video().waiting.add(started.elapsed());
+            if let Err(err) = acquired {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(());
                 }
@@ -677,7 +688,10 @@ mod win {
             // SAFETY: Valid `ID3D11Texture2D` pointer.
             unsafe { tex.GetDesc(&mut desc) };
             if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                return Err("Desktop format is not B8G8R8A8_UNORM".to_owned());
+                return Err(format!(
+                    "the screen has pixel format {} (HDR?), not {}",
+                    desc.Format.0, DXGI_FORMAT_B8G8R8A8_UNORM.0
+                ));
             }
             let size = (desc.Width, desc.Height);
             self.filling = 1 - self.filling;
@@ -708,6 +722,7 @@ mod win {
                 .as_ref()
                 .map(|s| (s.texture.clone(), s.size))
                 .ok_or("missing staging texture")?;
+            let started = Instant::now();
             let row_bytes = width as usize * 4;
             let mut frame = self.blank_frame(row_bytes * height as usize);
             let out = Arc::get_mut(&mut frame).ok_or("frame buffer is in use")?;
@@ -735,10 +750,44 @@ mod win {
             if !usable {
                 return Err("DXGI staging map returned invalid pointer or pitch".to_owned());
             }
+            stats().video().reading.add(started.elapsed());
             if self.spare.len() < 8 {
                 self.spare.push(Arc::clone(&frame));
             }
             Ok(frame)
+        }
+    }
+
+    /// Which screen is captured, and by which graphics card.
+    fn log_duplication(
+        adapter: &IDXGIAdapter,
+        output: &IDXGIOutput,
+        wanted: HMONITOR,
+        dupl: &IDXGIOutputDuplication,
+    ) {
+        let text = |wide: &[u16]| {
+            String::from_utf16_lossy(wide).trim_end_matches('\0').to_owned()
+        };
+        // SAFETY: Valid adapter.
+        let card = unsafe { adapter.GetDesc() }.map_or_else(|e| e.to_string(), |d| text(&d.Description));
+        // SAFETY: Valid duplication.
+        let mode = unsafe { dupl.GetDesc() };
+        let refresh = mode.ModeDesc.RefreshRate;
+        // SAFETY: Valid output.
+        let Ok(desc) = (unsafe { output.GetDesc() }) else {
+            return;
+        };
+        log::info!(
+            "Capturing display {} with {card}: {}x{} at {:.1} Hz, pixel format {}, picture in {} memory",
+            text(&desc.DeviceName),
+            mode.ModeDesc.Width,
+            mode.ModeDesc.Height,
+            f64::from(refresh.Numerator) / f64::from(refresh.Denominator.max(1)),
+            mode.ModeDesc.Format.0,
+            if mode.DesktopImageInSystemMemory.as_bool() { "system" } else { "video" }
+        );
+        if desc.Monitor != wanted {
+            log::warn!("{card} does not drive the wanted display, so another one is captured");
         }
     }
 
@@ -883,6 +932,22 @@ mod win {
     // SAFETY: `MfH264Encoder` is initialized on COM MTA and only owned/invoked by one capture thread at a time.
     unsafe impl Send for MfH264Encoder {}
 
+    fn encoder_name(encoder: &IMFActivate) -> String {
+        let mut name = PWSTR::null();
+        let mut len = 0;
+        // SAFETY: Both pointers are to live locals. The text is copied and then freed, once.
+        unsafe {
+            let found =
+                encoder.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name, &mut len);
+            if found.is_err() || name.is_null() {
+                return "an encoder without a name".to_owned();
+            }
+            let text = String::from_utf16_lossy(name.as_wide());
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            text
+        }
+    }
+
     impl MfH264Encoder {
         pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
             let com_mf = ComMfScope::enter()?;
@@ -916,6 +981,7 @@ mod win {
 
             let mut transform_opt: Option<IMFTransform> = None;
             let mut last_err = "Failed to activate H264 MFT".to_owned();
+            log::debug!("Windows offers {count} H.264 encoders for the processor");
             for idx in 0..count as usize {
                 // SAFETY: `MFTEnumEx` allocated `count` `Option<IMFActivate>` entries in `activates`.
                 let act_slot = unsafe { activates.add(idx) };
@@ -924,14 +990,18 @@ mod win {
                 if transform_opt.is_none()
                     && let Some(act) = act_opt
                 {
+                    let name = encoder_name(&act);
                     // SAFETY: Activating enumerated `IMFActivate`.
                     match unsafe { act.ActivateObject::<IMFTransform>() } {
                         Ok(mft) => match configure_mft_types(&mft, width, height, fps, bitrate_kbps)
                         {
-                            Ok(()) => transform_opt = Some(mft),
-                            Err(err) => last_err = err,
+                            Ok(()) => {
+                                log::info!("Windows' encoder: {name}");
+                                transform_opt = Some(mft);
+                            }
+                            Err(err) => last_err = format!("{name}: {err}"),
                         },
-                        Err(err) => last_err = format!("ActivateObject H264 MFT: {err}"),
+                        Err(err) => last_err = format!("ActivateObject {name}: {err}"),
                     }
                 }
             }

@@ -1,5 +1,7 @@
 //! Cohesive embedded FilmCraft multi-track timeline editor panel inside Replayo.
 
+use std::time::Instant;
+
 use egui::{Button, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use filmcraft_ui_egui::FilmcraftApp;
 use replayo_core::bundle::open_clip_in_filmcraft_session;
@@ -23,8 +25,11 @@ pub fn load_clip_into_filmcraft(
     editor: &mut EditorHostState,
     clip: ClipEntry,
 ) -> Result<(), String> {
+    let started = Instant::now();
+    log::info!("Loading {} into FilmCraft", clip.folder.display());
     open_clip_in_filmcraft_session(&mut filmcraft.session, &clip)?;
     filmcraft.sync_after_replayo_open();
+    log::info!("The clip is in FilmCraft after {} ms", started.elapsed().as_millis());
     editor.active_clip = Some(clip);
     Ok(())
 }

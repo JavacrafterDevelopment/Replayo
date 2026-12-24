@@ -2,6 +2,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,13 +187,17 @@ pub struct ClipLibrary {
 
 impl ClipLibrary {
     pub fn scan(root: PathBuf) -> Self {
+        let started = Instant::now();
         let mut clips = Vec::new();
-        if let Ok(entries) = fs::read_dir(&root) {
+        let entries = fs::read_dir(&root)
+            .map_err(|err| log::warn!("The clips folder {} is not readable: {err}", root.display()));
+        if let Ok(entries) = entries {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    if let Some(clip) = load_bundle_dir(&path) {
-                        clips.push(clip);
+                    match load_bundle_dir(&path) {
+                        Some(clip) => clips.push(clip),
+                        None => log::debug!("Not a clip that can be shown: {}", path.display()),
                     }
                 } else if is_standalone_video(&path)
                     && let Some(clip) = adopt_standalone_video(&path)
@@ -202,6 +207,12 @@ impl ClipLibrary {
             }
         }
         clips.sort_by(|a, b| b.created_utc.cmp(&a.created_utc));
+        log::info!(
+            "{} clips and recordings in {}, listed in {} ms",
+            clips.len(),
+            root.display(),
+            started.elapsed().as_millis()
+        );
         Self { root, clips }
     }
 

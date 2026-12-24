@@ -85,6 +85,7 @@ mod win {
             let product_code = read_text(HKEY_LOCAL_MACHINE, REPLAYO_KEY, w!("ProductCode"))?;
             let dir = PathBuf::from(read_text(HKEY_LOCAL_MACHINE, REPLAYO_KEY, w!("InstallDir"))?);
             let own = std::env::current_exe().ok()?;
+            log::info!("A copy for all users is installed in {}", dir.display());
             // It becomes part of a command that an administrator runs.
             let is_code = product_code.len() == 38
                 && product_code.starts_with('{')
@@ -106,6 +107,7 @@ mod win {
                     }
                 });
                 wait_for_installer();
+                log::info!("Asking Windows Installer to remove {}", self.product_code);
                 let result = self.uninstall();
                 done.store(true, Ordering::Relaxed);
                 result
@@ -141,6 +143,7 @@ mod win {
                 }
                 let _ = CloseHandle(info.hProcess);
             }
+            log::info!("Windows Installer ended with code {code}");
             match code {
                 // Removed, not installed any more, or removed except for files in use.
                 0 | 1605 | 3010 => Ok(()),
@@ -169,6 +172,7 @@ mod win {
                     );
                     let path = PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
                     if known.is_ok() && is_inside(&path, &self.dir) && !ask_to_close(pid) {
+                        log::info!("Ending the old copy (process {pid}), which has no window");
                         let _ = TerminateProcess(process, 0);
                     }
                     let _ = CloseHandle(process);
@@ -222,6 +226,7 @@ mod win {
                     .is_ok()
             };
             if !running {
+                log::debug!("No installer is running after {} ms", started.elapsed().as_millis());
                 return;
             }
             std::thread::sleep(Duration::from_millis(300));

@@ -28,15 +28,17 @@ pub fn build(render_state: RenderState, mark: MarkHeld, ctx: egui::Context) -> R
         .stack_size(BUILD_STACK)
         .spawn(move || {
             let started = std::time::Instant::now();
+            log::info!("The graphics driver starts building the editor's shaders");
             let prepared = prepare_gpu(render_state);
-            log::info!(
-                "Editor graphics {} after {} ms",
-                if prepared.is_ok() { "ready" } else { "unavailable" },
-                started.elapsed().as_millis()
-            );
+            let took = started.elapsed().as_millis();
+            match &prepared {
+                Ok(_) => log::info!("Editor graphics ready after {took} ms"),
+                Err(err) => log::warn!("Editor graphics unavailable after {took} ms: {err:?}"),
+            }
             let _ = tx.send(prepared);
             ctx.request_repaint();
             mark.settle();
+            log::info!("The graphics card still works some seconds after starting the editor");
         });
     if let Err(err) = spawned {
         log::warn!("Editor graphics not started: {err}");

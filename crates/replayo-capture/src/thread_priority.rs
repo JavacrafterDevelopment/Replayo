@@ -16,7 +16,10 @@ mod imp {
         let mut index = 0;
         // SAFETY: `task` is a constant string and `index` outlives the call.
         match unsafe { AvSetMmThreadCharacteristicsW(task, &mut index) } {
-            Ok(handle) => Raised(Some(handle)),
+            Ok(handle) => {
+                log::debug!("Capture thread has raised priority");
+                Raised(Some(handle))
+            }
             Err(err) => {
                 log::warn!("Capture thread keeps normal priority: {err}");
                 Raised(None)

@@ -37,12 +37,14 @@ mod directx {
             while let Ok(adapter) = factory.EnumAdapters1(i) {
                 i += 1;
                 let Ok(desc) = adapter.GetDesc1() else { continue };
+                let name = String::from_utf16_lossy(&desc.Description);
+                log::debug!("NVENC: graphics card {}: {} (maker {:#06x})", i - 1, name.trim_end_matches('\0'), desc.VendorId);
                 if desc.VendorId != NVIDIA {
                     continue;
                 }
                 let mut device = None;
                 let adapter: IDXGIAdapter = adapter.cast().map_err(|e| e.to_string())?;
-                if D3D11CreateDevice(
+                let created = D3D11CreateDevice(
                     &adapter,
                     D3D_DRIVER_TYPE_UNKNOWN,
                     HMODULE::default(),
@@ -52,11 +54,11 @@ mod directx {
                     Some(&mut device),
                     None,
                     None,
-                )
-                .is_ok()
-                    && let Some(d) = device
-                {
-                    return Ok(d);
+                );
+                match (created, device) {
+                    (Ok(()), Some(d)) => return Ok(d),
+                    (Err(e), _) => log::warn!("NVENC: no Direct3D device on this graphics card: {e}"),
+                    _ => {}
                 }
             }
         }

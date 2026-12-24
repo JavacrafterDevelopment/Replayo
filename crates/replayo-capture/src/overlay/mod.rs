@@ -43,6 +43,7 @@ impl Overlay {
 
     /// Shows `notice`, replacing the one on screen.
     pub fn show(&self, notice: Notice) {
+        log::debug!("Notice over the game: {notice:?}");
         if let Some(notices) = &self.notices {
             let _ = notices.send(notice);
         }
