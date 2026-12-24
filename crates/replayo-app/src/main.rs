@@ -17,6 +17,7 @@ mod recording_encoder;
 mod settings_view;
 mod startup;
 mod theme;
+mod window_motion;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ use crate::editor_view::{EditorAction, EditorHostState, load_clip_into_filmcraft
 use crate::filmcraft_host::{FilmcraftHost, Opened, limit_decoder_memory};
 use crate::settings_view::{SettingsAction, SettingsViewState, show_settings_view};
 use crate::theme::{apply_theme_preference, format_duration, install_replayo_themes, palette};
+use crate::window_motion::WindowMotion;
 
 /// How often a running Replayo looks for updates.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
@@ -128,6 +130,7 @@ struct ReplayoApp {
     logged_settings: BTreeMap<String, String>,
     /// When the frame that is being made was begun.
     frame_started: Instant,
+    motion: WindowMotion,
     /// The start window, until this one has painted something.
     splash: SharedSplash,
     settings: ReplayoSettings,
@@ -371,6 +374,7 @@ fn create_replayo_app(
     started_with: StartedWith,
 ) -> ReplayoApp {
     install_replayo_themes(&cc.egui_ctx, settings.theme);
+    window_motion::draw_nothing_for_moves(&cc.egui_ctx);
 
     let wake = cc.egui_ctx.clone();
     let (files_service, panels) =
@@ -458,6 +462,7 @@ fn create_replayo_app(
         logged_tab: None,
         logged_settings,
         frame_started: Instant::now(),
+        motion: WindowMotion::default(),
         splash,
         settings,
         library,
@@ -551,8 +556,7 @@ impl eframe::App for ReplayoApp {
             *splash = None;
         }
         craft::ui::shell::embed::logic(ctx, || craft::ui::shell::embed::CloseDecision::Close);
-        // Keep subtle UI animation responsive while recording/monitoring meters.
-        ctx.request_repaint_after(Duration::from_millis(66));
+        self.motion.request_live_refresh(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
