@@ -207,7 +207,7 @@ fn rename_old_tracks(session: &mut Session) {
 fn stem_label(kind: AudioStemKind) -> Label {
     match kind {
         AudioStemKind::Game => Label::Cerulean,
-        AudioStemKind::Discord => Label::Violet,
+        AudioStemKind::Discord => Label::Blue,
         AudioStemKind::Other => Label::Teal,
         AudioStemKind::Microphone => Label::Mango,
     }

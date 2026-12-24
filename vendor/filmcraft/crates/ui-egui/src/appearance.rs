@@ -44,6 +44,9 @@ const STUDIO: &str = "craft.studio";
 /// The suite theme FilmCraft's Dark (Medium) and Light looks pin.
 const PRO: &str = "craft.pro";
 
+/// The accent of dark mode, which is gray and black throughout Replayo.
+const DARK_ACCENT: &str = "#6e6e73";
+
 /// The egui family the medium-weight labels draw with.
 const MEDIUM: &str = "medium";
 
@@ -102,7 +105,7 @@ pub fn root_env(selection: &Accepted, system: &SystemState, highlight: &str) -> 
     };
     let slot = chosen.theme.slot(mode);
     let theme = if slot.is_app_default() { defaults.theme.slot(mode).clone() } else { slot.clone() };
-    let mut env = RootEnv::new().mode(chosen.mode).contrast(chosen.contrast).density(chosen.size).theme(theme).set(chosen.set).accent(accent(highlight));
+    let mut env = RootEnv::new().mode(chosen.mode).contrast(chosen.contrast).density(chosen.size).theme(theme).set(chosen.set).accent(accent(highlight, mode));
     env.motion = chosen.motion;
     env.text_size = chosen.text_size;
     env.sizes = Arc::clone(&SIZES);
@@ -307,13 +310,11 @@ pub fn root_env(selection: &Accepted, system: &SystemState, highlight: &str) -> 
 }
 
 /// The accent seed the saved highlight colour (`appearance.highlightColor`, `#rrggbb`) asks for:
-/// `None` for the default highlight, which keeps the theme's own accent, and for a value that is
-/// no colour.
-pub fn accent(highlight: &str) -> Option<Rgba> {
-    if highlight.eq_ignore_ascii_case(DEFAULT_HIGHLIGHT) {
-        return None;
-    }
-    Rgba::from_hex(highlight)
+/// for the default highlight and for a value that is no colour, Replayo's gray in dark mode and
+/// `None`, which keeps the theme's own accent, in light mode.
+pub fn accent(highlight: &str, mode: Mode) -> Option<Rgba> {
+    let chosen = if highlight.eq_ignore_ascii_case(DEFAULT_HIGHLIGHT) { None } else { Rgba::from_hex(highlight) };
+    chosen.or_else(|| if mode == Mode::Dark { Rgba::from_hex(DARK_ACCENT) } else { None })
 }
 
 /// Where the interface fonts come from: the craft-fonts faces and the system's fallback faces. The
@@ -595,14 +596,19 @@ mod tests {
         Accepted { suite, ..Accepted::default() }
     }
 
-    /// Only a highlight of one's own replaces the theme's accent: the saved default, in any case, and
-    /// a value that is no colour keep it.
+    /// Only a highlight of one's own replaces the default accent: gray in dark mode, the theme's own in
+    /// light mode. The saved default, in any case, and a value that is no colour keep it.
     #[test]
-    fn the_default_highlight_keeps_the_theme_accent() {
-        assert_eq!(accent(DEFAULT_HIGHLIGHT), None, "the default highlight keeps the theme's own accent");
-        assert_eq!(accent(&DEFAULT_HIGHLIGHT.to_uppercase()), None, "in any case");
-        assert_eq!(accent("not a colour"), None);
-        assert!(accent("#e0457b").is_some(), "a colour of one's own is an accent");
+    fn the_default_highlight_is_gray_in_dark_mode() {
+        let gray = Rgba::from_hex(DARK_ACCENT);
+        assert!(gray.is_some());
+        for highlight in [DEFAULT_HIGHLIGHT, &DEFAULT_HIGHLIGHT.to_uppercase(), "not a colour"] {
+            assert_eq!(accent(highlight, Mode::Dark), gray, "{highlight}");
+            assert_eq!(accent(highlight, Mode::Light), None, "{highlight}");
+        }
+        for mode in [Mode::Light, Mode::Dark] {
+            assert_eq!(accent("#e0457b", mode), Rgba::from_hex("#e0457b"), "a colour of one's own is an accent");
+        }
     }
 
     /// The control channel's `dark` is production's Darkest look, not the saved name `dark` (the medium
