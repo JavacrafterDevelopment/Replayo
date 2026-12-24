@@ -79,7 +79,7 @@ pub fn show_editor_view(
                 } else {
                     ui.label(
                         RichText::new(
-                            "FilmCraft Timeline Workspace (select a clip from Dashboard or edit freely)",
+                            "Video Editor Timeline Workspace (select a clip from Dashboard or edit freely)",
                         )
                         .color(pal.text_secondary),
                     );

@@ -65,7 +65,9 @@ pub fn panel_label(name: &str) -> &str {
     }
 }
 
-pub const DEFAULT_PRESET: &str = "FilmCraft Default";
+pub const DEFAULT_PRESET: &str = "Video Editor Default";
+/// [`DEFAULT_PRESET`] before it was renamed; the sets kept from edits of it are named after it.
+const FORMER_DEFAULT_PRESET: &str = "FilmCraft Default";
 pub const PREMIERE_PRESET: &str = "Premiere Pro Compatible";
 pub const FCP_PRESET: &str = "Final Cut Pro Compatible";
 pub const AVID_PRESET: &str = "Avid Media Composer Compatible";
@@ -426,7 +428,7 @@ fn read_text(path: &Path) -> std::result::Result<String, String> {
 fn read_legacy(path: &Path) -> std::result::Result<PresetFile, String> {
     let text = read_text(path)?;
     let f = serde_json::from_str::<PresetFile>(&text).map_err(|e| e.to_string())?;
-    if f.format == FILE_FORMAT { Ok(f) } else { Err("not a FilmCraft keyboard shortcuts file".into()) }
+    if f.format == FILE_FORMAT { Ok(f) } else { Err("not a Video Editor keyboard shortcuts file".into()) }
 }
 
 /// The custom set an imported file becomes: the set's own name, else "Imported"; never a built-in
@@ -842,6 +844,7 @@ impl Shortcuts {
     fn adopt(&mut self, profiles: Profiles, save: bool) {
         self.profiles = profiles;
         self.profiles.reconcile(&self.builtins);
+        self.rename_former_default();
         self.clean_sets();
         let overrides = self.profiles.active_overrides(&self.builtins).clone();
         self.committed_mut().set_overrides(overrides);
@@ -850,6 +853,17 @@ impl Shortcuts {
             self.persist();
         }
         self.refresh();
+    }
+
+    /// Names the user's copies of the default set ("FilmCraft Default (Edited)") after its present name.
+    fn rename_former_default(&mut self) {
+        let former: Vec<String> = self.profiles.sets().keys().filter(|name| name.starts_with(FORMER_DEFAULT_PRESET)).cloned().collect();
+        for name in former {
+            let renamed = name.replacen(FORMER_DEFAULT_PRESET, DEFAULT_PRESET, 1);
+            if let Err(e) = self.profiles.rename(&name, &renamed, &self.builtins) {
+                log::warn!("the keyboard shortcuts {name} keep their name: {e}");
+            }
+        }
     }
 
     // ---------------------------------------------------------------- commands

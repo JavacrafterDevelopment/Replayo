@@ -676,7 +676,7 @@ impl ReplayoApp {
             self.editor_notice_shown = true;
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("Opening FilmCraft Editor...")
+                    RichText::new("Opening Video Editor...")
                         .size(16.0)
                         .color(palette(ui.ctx()).text_secondary),
                 );
@@ -689,8 +689,8 @@ impl ReplayoApp {
         {
             self.save_settings();
             self.show_toast(ToastNotice {
-                message: "Replayo closed last time while FilmCraft was starting your graphics \
-                          card, so FilmCraft now runs without it. You can turn it back on in \
+                message: "Replayo closed last time while the Video Editor was starting your graphics \
+                          card, so the Video Editor now runs without it. You can turn it back on in \
                           Settings."
                     .to_owned(),
                 clip_to_open: None,
@@ -709,7 +709,7 @@ impl ReplayoApp {
         {
             self.tab = AppTab::Dashboard;
             self.show_toast(ToastNotice {
-                message: format!("Could not open clip in FilmCraft: {err}"),
+                message: format!("Could not open clip in the Video Editor: {err}"),
                 clip_to_open: None,
                 expires_at: Instant::now() + Duration::from_secs(7),
                 is_error: true,
@@ -814,7 +814,7 @@ impl ReplayoApp {
             return;
         }
         if self.filmcraft.is_exporting() {
-            self.show_error("FilmCraft is still exporting. Update when it has finished.".to_owned());
+            self.show_error("The Video Editor is still exporting. Update when it has finished.".to_owned());
             return;
         }
         if self.filmcraft.has_unsaved_changes()
@@ -822,7 +822,7 @@ impl ReplayoApp {
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Update Replayo")
                 .set_description(
-                    "The project in FilmCraft has changes that are not saved. Update without \
+                    "The project in the Video Editor has changes that are not saved. Update without \
                      saving them?",
                 )
                 .set_buttons(rfd::MessageButtons::YesNo)
@@ -890,7 +890,7 @@ impl ReplayoApp {
         for (tab, label) in [
             (AppTab::Dashboard, "Clips & Library"),
             (AppTab::Studio, "Capture Studio"),
-            (AppTab::Editor, "FilmCraft Editor"),
+            (AppTab::Editor, "Video Editor"),
             (AppTab::Settings, "Settings"),
         ] {
             let active = self.tab == tab;
@@ -1056,7 +1056,7 @@ impl ReplayoApp {
                             && ui
                                 .add(
                                     Button::new(
-                                        RichText::new("Edit in FilmCraft")
+                                        RichText::new("Edit in Video Editor")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -1151,7 +1151,7 @@ impl ReplayoApp {
                     let _ = std::fs::create_dir_all(&projects_dir);
                     if let Some(path) = rfd::FileDialog::new()
                         .set_directory(&projects_dir)
-                        .add_filter("FilmCraft Project", &["fcproj"])
+                        .add_filter("Video Editor Project", &["fcproj"])
                         .set_file_name("replayo-edit.fcproj")
                         .save_file()
                     {

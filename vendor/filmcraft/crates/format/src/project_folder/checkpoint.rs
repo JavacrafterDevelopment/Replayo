@@ -138,7 +138,7 @@ pub fn load_checkpoint(dir: &Path, checkpoint: &Checkpoint) -> io::Result<Loaded
     }
     let project = document.get_mut("project").and_then(Value::as_object_mut).ok_or_else(|| invalid("missing project"))?;
     project.insert("items".into(), json!(items));
-    crate::decode(&serde_json::to_vec(&document)?).map_err(invalid)
+    crate::decode(&serde_json::to_vec(&document)?).map_err(|e| invalid(crate::error_text(&e)))
 }
 
 fn file_name(number: u64) -> String {

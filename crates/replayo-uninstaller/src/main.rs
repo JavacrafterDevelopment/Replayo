@@ -9,7 +9,7 @@
 //! - Removes the MSI package, program files, shortcuts, registry entries, settings, logs,
 //!   caches, and FilmCraft autosave data.
 //! - Preserves saved clips, recordings, and projects unless the user explicitly checks
-//!   "Also delete saved clips, recordings, and FilmCraft projects" and confirms.
+//!   "Also delete saved clips, recordings, and Video Editor projects" and confirms.
 //! - Supports `--cleanup-only` (invoked by MSI CustomAction on direct `msiexec /x` removal)
 //!   and `--silent` (invoked by `QuietUninstallString`).
 
@@ -620,7 +620,7 @@ mod win {
             hinst,
             &ChildSpec {
                 class: "BUTTON",
-                text: "Also delete saved clips, recordings, and FilmCraft projects",
+                text: "Also delete saved clips, recordings, and Video Editor projects",
                 style: (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_AUTOCHECKBOX as u32,
                 rect: [24, 168, 484, 24],
                 id: IDC_CHECK_CLIPS,
@@ -805,7 +805,7 @@ mod win {
                 hwnd,
                 "Confirm Delete Clips & Projects",
                 &format!(
-                    "Permanently delete all saved clips, recordings, and FilmCraft projects in:\n\n{clips_str}\n\nThis cannot be undone. Are you sure?"
+                    "Permanently delete all saved clips, recordings, and Video Editor projects in:\n\n{clips_str}\n\nThis cannot be undone. Are you sure?"
                 ),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             );

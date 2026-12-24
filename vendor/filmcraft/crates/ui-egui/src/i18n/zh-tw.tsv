@@ -5,7 +5,7 @@
 # Keep source text, placeholders such as {name}, escaped sequences (\n, \t, \\),
 # and trailing ellipses (…). Use Taiwan Traditional Chinese video-editing terminology.
 
-	About FilmCraft	關於 FilmCraft
+	About Video Editor	關於 Video Editor
 	Add Audio Submix Track	新增音訊子混音軌道
 	Add Caption at Playhead	在播放頭新增字幕
 	Add Chapter Marker…	新增章節標記…
@@ -124,9 +124,9 @@
 	File	檔案
 	File…	檔案…
 	Fill frame	填滿影格
-	FilmCraft Help…	FilmCraft 說明…
-	FilmCraft on GitHub	GitHub 上的 FilmCraft
-	FilmCraft on getartcraft.com	getartcraft.com 上的 FilmCraft
+	Video Editor Help…	Video Editor 說明…
+	Video Editor on GitHub	GitHub 上的 Video Editor
+	Video Editor on getartcraft.com	getartcraft.com 上的 Video Editor
 	Find Next	尋找下一個
 	Find…	尋找…
 	Fit	符合視窗
@@ -293,7 +293,7 @@
 	Select Previous Graphic	選取上一個圖形
 	Select Previous Layer	選取上一個圖層
 	Selection Follows Playhead	選取項目跟隨播放頭
-	Selection as FilmCraft Project…	將選取項目另存為 FilmCraft 專案…
+	Selection as Video Editor Project…	將選取項目另存為 Video Editor 專案…
 	Selection…	選取範圍…
 	Send Backward	下移一層
 	Send to Back	移至最底層
@@ -419,8 +419,8 @@
 	No background jobs.	目前沒有背景工作。
 	Recover Unsaved Changes	復原未儲存的變更
 	Untitled	未命名
-	FilmCraft was closed while “{name}” had unsaved changes.	FilmCraft 關閉時，「{name}」仍有未儲存的變更。
-	FilmCraft quit unexpectedly while “{name}” had unsaved changes.	FilmCraft 意外結束時，「{name}」仍有未儲存的變更。
+	Video Editor was closed while “{name}” had unsaved changes.	Video Editor 關閉時，「{name}」仍有未儲存的變更。
+	Video Editor quit unexpectedly while “{name}” had unsaved changes.	Video Editor 意外結束時，「{name}」仍有未儲存的變更。
 	Recover unsaved changes from {when}?	要復原 {when} 的未儲存變更嗎？
 	The project had not been saved yet.	此專案尚未儲存。
 	{n} sessions have unsaved changes:	{n} 個工作階段有未儲存的變更：
@@ -943,7 +943,7 @@
 	Font family	字型系列
 	Label Colors	標籤顏色
 	Decoded frames held for the monitors and thumbnails: {used} of {budget}.	監視器與縮圖所保留的解碼影格：{used}／{budget}。
-	FilmCraft keeps the rest of the RAM free for other applications.	FilmCraft 會將其餘 RAM 留給其他應用程式使用。
+	Video Editor keeps the rest of the RAM free for other applications.	Video Editor 會將其餘 RAM 留給其他應用程式使用。
 	not available in this session	此工作階段無法使用
 	Currently: {loc} — {files} file(s), {size}	目前：{loc} — {files} 個檔案，{size}
 	 ({ch} output channels)	 （{ch} 個輸出聲道）
@@ -1051,7 +1051,7 @@
 	Video Frame	視訊影格
 	Pin To	錨定至
 	Pinned Edges	固定邊緣
-	FilmCraft Graphics Template	FilmCraft 圖形範本
+	Video Editor Graphics Template	Video Editor 圖形範本
 	{n} Font	{n} 的字型
 	{n} Size	{n} 的字級
 	{n} Color	{n} 的色彩
@@ -1061,7 +1061,7 @@
 	Export As Motion Graphics Template	匯出為動畫圖形範本
 	Category:	類別：
 	Editable properties:	可編輯屬性：
-	Saved as a FilmCraft graphics template (.fcgt) in your templates folder.	已儲存為 FilmCraft 圖形範本 (.fcgt)，位於範本資料夾中。
+	Saved as a Video Editor graphics template (.fcgt) in your templates folder.	已儲存為 Video Editor 圖形範本 (.fcgt)，位於範本資料夾中。
 	Exported graphics template to {path}	圖形範本已匯出至 {path}
 	Replace Fonts in Projects	取代專案中的字型
 	Fonts used in the project:	專案使用的字型：
@@ -1425,7 +1425,7 @@
 	Center of Sphere	球體中心
 	Cents	音分
 	Change to Color	轉換為色彩
-	Changes are copied in the background a moment after each edit. If FilmCraft quits unexpectedly, they are offered the next time it starts.	每次編輯後稍候，系統會在背景建立變更副本。若 FilmCraft 意外結束，下次啟動時會提供復原選項。
+	Changes are copied in the background a moment after each edit. If Video Editor quits unexpectedly, they are offered the next time it starts.	每次編輯後稍候，系統會在背景建立變更副本。若 Video Editor 意外結束，下次啟動時會提供復原選項。
 	Channel	色版
 	Channel Blur	色版模糊
 	Channel Mix	色版混合
@@ -2067,7 +2067,7 @@
 	Night	夜間
 	No Motion	無動態
 	No Scroll	不捲動
-	No plugins are installed. Changes will take effect the next time you start FilmCraft.	尚未安裝任何外掛程式。變更會在下次啟動 FilmCraft 時生效。
+	No plugins are installed. Changes will take effect the next time you start Video Editor.	尚未安裝任何外掛程式。變更會在下次啟動 Video Editor 時生效。
 	Noise	雜訊
 	Noise & Grain	雜訊與顆粒
 	Noise (Legacy)	雜訊（舊版）
@@ -2498,7 +2498,7 @@
 	Template Properties	範本屬性
 	Text Animator	文字動畫器
 	Text Color	文字色彩
-	The media cache holds render previews of unsaved projects and other files FilmCraft can recreate. Deleting them is always safe; FilmCraft rebuilds them as needed.	媒體快取會儲存未儲存專案的算繪預覽，以及 FilmCraft 可重新產生的其他檔案。這些檔案都可安心刪除；FilmCraft 會在需要時重新建立。
+	The media cache holds render previews of unsaved projects and other files Video Editor can recreate. Deleting them is always safe; Video Editor rebuilds them as needed.	媒體快取會儲存未儲存專案的算繪預覽，以及 Video Editor 可重新產生的其他檔案。這些檔案都可安心刪除；Video Editor 會在需要時重新建立。
 	Thickness	厚度
 	Tile Gradient	平鋪漸層
 	Tilt	傾斜
@@ -2708,7 +2708,7 @@
 	System Compatibility Report	系統相容性報告
 	no GPU adapter: the CPU compositor is used	沒有可用的 GPU 配接器：改用 CPU 合成器
 	Avid Log Exchange	Avid Log Exchange
-	FilmCraft Project	FilmCraft 專案
+	Video Editor Project	Video Editor 專案
 	{name} Selection.fcproj	{name} 選取項目.fcproj
 	{name} (Simplified)	{name}（簡化版）
 	Find in:	搜尋位置：
@@ -2846,7 +2846,7 @@
 	Start Queue	啟動佇列
 	Stop	停止
 	Clear Finished	清除已完成項目
-	Not supported by FilmCraft's encoders yet	FilmCraft 編碼器目前尚未支援
+	Not supported by Video Editor's encoders yet	Video Editor 編碼器目前尚未支援
 	Sequence name	序列名稱
 	Folder	資料夾
 	Preset	預設集
@@ -2930,7 +2930,7 @@
 	Drag a clip to slide it between its neighbours.	拖曳片段，讓它在相鄰片段之間滑動。
 	Drag to scroll the timeline.	拖曳以捲動時間軸。
 	Click to zoom in; Opt-click to zoom out.	按一下以放大；按住 Opt 再按一下以縮小。
-	FilmCraft hit an error	FilmCraft 發生錯誤
+	Video Editor hit an error	Video Editor 發生錯誤
 	Details: {path}	詳細資料：{path}
 	Opened {url}	已開啟 {url}
 	(empty)	（空白）
@@ -3161,7 +3161,7 @@
 	QuickTime, ProRes 422 LT, 24-bit 48 kHz PCM	QuickTime，ProRes 422 LT、24 位元 48 kHz PCM
 	QuickTime, ProRes 422 Proxy, 24-bit 48 kHz PCM	QuickTime，ProRes 422 Proxy、24 位元 48 kHz PCM
 	QuickTime, ProRes 422, 24-bit 48 kHz PCM	QuickTime，ProRes 422、24 位元 48 kHz PCM
-	Quit FilmCraft	結束 FilmCraft
+	Quit Video Editor	結束 Video Editor
 	Rate Stretch Tool	速度延展工具
 	Razor Tool	剃刀工具
 	Rectangle Tool	矩形工具
@@ -3457,8 +3457,8 @@
 	Composite in Linear Color	以線性色彩合成
 	Auto Tone Map Media (HDR and log into SDR)	自動將媒體色調映射（HDR 與 Log 轉為 SDR）
 	Configure…	設定…
-	Not supported in FilmCraft yet	FilmCraft 目前尚未支援
-	FilmCraft always composites in linear light	FilmCraft 一律以線性光合成
+	Not supported in Video Editor yet	Video Editor 目前尚未支援
+	Video Editor always composites in linear light	Video Editor 一律以線性光合成
 	Loop marked range	循環播放標記範圍
 	Play Source	播放來源
 	Source Play/Stop	來源播放／停止
@@ -3479,7 +3479,7 @@
 	Fill Type	填色類型
 	GPU Rendering	GPU 算繪
 	Gradient Angle	漸層角度
-	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API or NVDEC for H.264 and HEVC on Linux) for the streams it supports, and FilmCraft's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	硬體解碼：自動模式會對支援的串流使用系統視訊解碼器（macOS 的 VideoToolbox、Windows 的 Media Foundation，以及 Linux 上用於 H.264 和 HEVC 的 VA-API 或 NVDEC）。其他情況或硬體解碼失敗時，會使用 FilmCraft 自有的解碼器。已開啟的媒體會保留原有解碼器，直到重新開啟。
+	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API or NVDEC for H.264 and HEVC on Linux) for the streams it supports, and Video Editor's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	硬體解碼：自動模式會對支援的串流使用系統視訊解碼器（macOS 的 VideoToolbox、Windows 的 Media Foundation，以及 Linux 上用於 H.264 和 HEVC 的 VA-API 或 NVDEC）。其他情況或硬體解碼失敗時，會使用 Video Editor 自有的解碼器。已開啟的媒體會保留原有解碼器，直到重新開啟。
 	In	入點
 	Light Theme	淺色主題
 	Linear Gradient	線性漸層
@@ -3581,7 +3581,7 @@
 	Clear Recent Files	清除最近使用的檔案
 	Couldn't open your web browser	無法開啟網頁瀏覽器
 	FLAC stores whole-number samples only	FLAC 僅儲存整數樣本
-	Hide FilmCraft	隱藏 FilmCraft
+	Hide Video Editor	隱藏 Video Editor
 	Hide Others	隱藏其他
 	MXF export writes integer PCM only	MXF 匯出僅寫入整數 PCM
 	Open Recent	開啟最近使用的專案
@@ -3593,7 +3593,7 @@
 	Saves this session's log and shows it in your file manager.	儲存本次工作階段的記錄檔，並在檔案管理器中顯示。
 	Settings	設定
 	Shows a report on this computer.	顯示此電腦的報告。
-	Shows the version, community links and credits in a FilmCraft window.	在 FilmCraft 視窗中顯示版本、社群連結與致謝資訊。
+	Shows the version, community links and credits in a Video Editor window.	在 Video Editor 視窗中顯示版本、社群連結與致謝資訊。
 	no Korean font is installed on this system; the interface stays in English	此系統未安裝韓文字型；介面維持英文
 	List Color Grading Presets	列出色彩分級預設集
 	Apply Color Grading Preset	套用色彩分級預設集

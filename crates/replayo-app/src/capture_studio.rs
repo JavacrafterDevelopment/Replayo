@@ -288,7 +288,7 @@ fn show_audio_isolation_col(
             });
         });
         ui.label(
-            RichText::new("Only currently open apps appear below. Each active source is saved as an isolated WAV stem for FilmCraft.")
+            RichText::new("Only currently open apps appear below. Each active source is saved as an isolated WAV stem for the Video Editor.")
                 .size(11.5)
                 .color(pal.text_secondary),
         );

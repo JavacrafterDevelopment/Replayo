@@ -704,7 +704,7 @@ fn clip_menu(
     action: &mut Option<DashboardAction>,
 ) {
     ui.set_min_width(170.0);
-    if ui.button("Edit in FilmCraft").clicked() {
+    if ui.button("Edit in Video Editor").clicked() {
         *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
         ui.close();
     }
@@ -841,7 +841,7 @@ fn show_details(
     let resp = ui
         .interact(edit, Id::unique(("clip_card", &clip.id, "edit")), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Edit in FilmCraft");
+        .on_hover_text("Edit in Video Editor");
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Edit"));
     let (fill, color) = if resp.hovered() {
         (pal.accent, Color32::WHITE)
