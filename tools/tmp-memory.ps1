@@ -9,6 +9,10 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DM { [MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)] public string Name; public short Spec, Drv, Size, Extra; public int Fields, X, Y, Orient, Fixed; public short Color, Duplex, YRes, TT, Collate; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)] public string Form; public short LogPixels; public int Bits, W, H, Flags, Freq, a,b,c,d,e,f,g,h; }
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string n, int i, ref DM m);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref DM m, int f);
+  public static string Largest(){ var m=new DM(); m.Size=(short)Marshal.SizeOf(typeof(DM)); var best=m; var all=new List<string>(); for(int i=0;EnumDisplaySettingsW(null,i,ref m);i++){ all.Add(m.W+"x"+m.H); if((long)m.W*m.H>(long)best.W*best.H) best=m; } best.Fields=0x180000; int r=ChangeDisplaySettingsW(ref best,0); return "modes "+string.Join(" ",all.Distinct())+"; set "+best.W+"x"+best.H+" -> "+r; }
   public static void Key(byte k){ keybd_event(k,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(40); keybd_event(k,0,2,UIntPtr.Zero); }
   public static void Click(int x,int y){ SetCursorPos(x,y); System.Threading.Thread.Sleep(250); mouse_event(2,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(80); mouse_event(4,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(250);}
   public static void Wheel(int x,int y,int n){ SetCursorPos(x,y); for(int i=0;i<Math.Abs(n);i++){ mouse_event(0x800,0,0,n>0?120:-120,UIntPtr.Zero); System.Threading.Thread.Sleep(120);} }
@@ -57,9 +61,12 @@ function Measure-It($what, [switch]$Detail) {
   $p = Get-Process Replayo -EA 0 | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
   if (-not $p) { "RAM | $what | not running"; return }
   $priv = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=$($p.Id)").WorkingSetPrivate
-  "RAM | $what | task manager {0:0} MB | working set {1:0} MB | committed {2:0} MB | threads {3}" -f ($priv/1MB), ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB), $p.Threads.Count
+  $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
+  $used = $total - $m.AvailableBytes
+  "RAM | $what | task manager {0:0} MB | working set {1:0} MB | committed {2:0} MB | threads {3} | whole computer {4:0} MB, waiting for the disk {5:0} MB" -f ($priv/1MB), ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB), $p.Threads.Count, ($used/1MB), ($m.ModifiedPageListBytes/1MB)
   if ($Detail) { [Mem]::Report($p.Id, 40) }
 }
+$total = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
 $data = "C:\r\data"
 function Start-App($settings) {
   New-Item -ItemType Directory -Force $data | Out-Null
@@ -71,58 +78,82 @@ function Start-App($settings) {
   Start-Sleep 2
 }
 function Stop-App { Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 5; Get-Process Replayo -EA 0 | Stop-Process -Force; Start-Sleep 1 }
-$off = '{"theme":"dark","updates":{"autoUpdate":false},"capture":{"autoStartReplayBuffer":false}}'
-$on = '{"theme":"dark","updates":{"autoUpdate":false}}'
+function Settings($capture) { '{"theme":"dark","updates":{"autoUpdate":false},"capture":' + $capture + '}' }
+$off = Settings '{"autoStartReplayBuffer":false}'
+[W]::Largest()
+Start-Sleep 2
 "screen: " + [System.Windows.Forms.SystemInformation]::VirtualScreen
+# Moving noise, so that the video needs all of its bitrate.
+@'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Drawing.Common, System.Windows.Forms.Primitives, System.ComponentModel.Primitives, System.Drawing.Primitives, Microsoft.Win32.SystemEvents, System.Runtime -TypeDefinition @"
+using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Windows.Forms;
+public class Noise : Form { Bitmap[] b = new Bitmap[8]; int n;
+ public Noise(){ FormBorderStyle=FormBorderStyle.None; StartPosition=FormStartPosition.Manual; Bounds=Screen.PrimaryScreen.Bounds; DoubleBuffered=true; ShowInTaskbar=false;
+  var r=new Random(1); for(int i=0;i<8;i++){ b[i]=new Bitmap(480,270,PixelFormat.Format32bppRgb); var d=b[i].LockBits(new Rectangle(0,0,480,270),ImageLockMode.WriteOnly,PixelFormat.Format32bppRgb); var x=new byte[d.Stride*270]; r.NextBytes(x); Marshal.Copy(x,0,d.Scan0,x.Length); b[i].UnlockBits(d);} 
+  var t=new Timer{Interval=30}; t.Tick+=(s,e)=>{n++;Invalidate();}; t.Start(); }
+ protected override void OnPaint(PaintEventArgs e){ e.Graphics.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor; e.Graphics.DrawImage(b[n%8],ClientRectangle); }
+ protected override CreateParams CreateParams { get { var c=base.CreateParams; c.ExStyle|=0x08000000; return c; } } }
+"@
+[System.Windows.Forms.Application]::Run((New-Object Noise))
+'@ | Set-Content "$pwd/noise.ps1"
+$noise = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$pwd/noise.ps1" -PassThru -WindowStyle Hidden -RedirectStandardError "$pwd/noise.err"
+Start-Sleep 5
+Get-Content "$pwd/noise.err" | Select-Object -First 5
 "--- buffer off, no clips"
 Start-App $off; Start-Sleep 10
 Measure-It "window only" -Detail
-Shot "empty"
 Stop-App
-"--- buffer on"
-Start-App $on; Start-Sleep 5
-Measure-It "buffering, 15 s"
-Start-Sleep 35
-Measure-It "buffering, full" -Detail
-[W]::Key(0x77); Start-Sleep 10
-Measure-It "after a clip" -Detail
+"--- buffer on, 1080p"
+Start-App (Settings '{}'); Start-Sleep 40
+Measure-It "1080p buffering, full"
+[W]::Key(0x77); Start-Sleep 12
+Measure-It "1080p, 12 s after a clip"
 Shot "clip"
 Stop-App
 "--- 4K"
-$4k = '{"theme":"dark","updates":{"autoUpdate":false},"capture":{"resolution":"uhd4k","videoBitrateMbps":60}}'
-Start-App $4k; Start-Sleep 5
-Measure-It "4K buffering, 15 s"
-Start-Sleep 40
+$4k = '"resolution":"uhd4k","videoBitrateMbps":60'
+Start-App (Settings "{$4k}"); Start-Sleep 45
 Measure-It "4K buffering, full" -Detail
 [W]::Key(0x77); Start-Sleep 3
 Measure-It "4K, 3 s after a clip"
-Start-Sleep 12
-Measure-It "4K, 15 s after a clip" -Detail
+Start-Sleep 14
+Measure-It "4K, 17 s after a clip" -Detail
 Stop-App
 Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
-"--- 30 clips"
+"left in the buffer folder: " + (Get-ChildItem "$data\replay-buffer" -EA 0 | Measure-Object Length -Sum | % { "$($_.Count) files" })
+"--- 4K, buffer in RAM"
+Start-App (Settings "{$4k,`"bufferInMemory`":true}"); Start-Sleep 45
+Measure-It "4K buffering in RAM, full"
+Stop-App
+Stop-Process $noise -Force -EA 0
+"--- editor with the 4K clip"
 $clips = "$data\clips"
+Get-ChildItem $clips -Directory | % { "clip: $($_.Name): " + ((Get-ChildItem $_.FullName | % { "$($_.Name) $($_.Length)" }) -join ", ") }
+Start-App $off; Start-Sleep 4
+[W]::Click(400, 330); Start-Sleep 25
+Measure-It "editor with a 4K clip" -Detail
+Shot "editor"
+[W]::Key(0x20); Start-Sleep 8; [W]::Key(0x20); Start-Sleep 2
+Measure-It "editor after playing"
+[W]::Click(110, 124); Start-Sleep 12
+Measure-It "library, 12 s after the editor" -Detail
+[W]::SetCursorPos(400, 300) | Out-Null; Start-Sleep 2
+Shot "hover"
+Stop-App
+"--- 30 clips"
 $one = Get-ChildItem $clips -Directory | Sort-Object CreationTime | Select-Object -First 1
-"clip: " + ((Get-ChildItem $one.FullName | % { "$($_.Name) $($_.Length)" }) -join ", ")
 1..29 | % {
   $to = "$clips\copy$_"; Copy-Item $one.FullName $to -Recurse
   $j = (Get-Content "$to\clip.json" -Raw).Replace($one.Name, "copy$_") | ConvertFrom-Json
   $j.id = "copy$_"; $j | ConvertTo-Json -Depth 20 | Set-Content "$to\clip.json"
 }
 Start-App $off; Start-Sleep 10
-Measure-It "library of 30 clips" -Detail
 [W]::Wheel(600, 450, -40); Start-Sleep 6
-Measure-It "library scrolled through" -Detail
+Measure-It "library of 30 clips, scrolled through" -Detail
 Shot "library"
-"--- editor"
-[W]::Click(110, 202); Start-Sleep 25
-Measure-It "editor, empty"
-Shot "editor0"
-[W]::Click(110, 124); Start-Sleep 2; [W]::Wheel(600, 450, 60); Start-Sleep 2
-[W]::SetCursorPos(400, 300) | Out-Null; Start-Sleep 1
-Shot "hover"
 Stop-App
 "--- log"
 Get-Content "$data\logs\replayo.1.log" -EA 0 | Select-Object -Last 60
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 120
+Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
 exit 0
