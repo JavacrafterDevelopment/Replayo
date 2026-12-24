@@ -9,7 +9,7 @@ A Windows-first Rust game clipping and multi-track recording studio inspired by 
 - **Instant Replay + Plain Session Recording**: Rolling replay buffer defaulting to **30 seconds** (`F8`), plus full-session unlimited recording (`F9`) and instant microphone mute (`F10`). A small notice at the top right of the game tells how many seconds were saved.
 - **Hotkeys of Up to 3 Keys**: Press the keys you want in Settings (`F8`, `Fn+F8`, `Ctrl+F+Z`). They use Windows Raw Input and `RegisterHotKey`, never keyboard hooks.
 - **Separated Audio Tracks + Bundled FilmCraft**:
-  - `V1` — Game Video (DXGI Desktop Duplication / GDI fallback, Media Foundation H.264 / `craft-video`)
+  - `V1` — Game Video (DXGI Desktop Duplication / GDI fallback, NVIDIA NVENC, Media Foundation H.264 or `craft-video`)
   - `A1` — Isolated Game Audio (`WASAPI` process loopback include)
   - `A2` — Isolated Discord / Voice Chat (`Discord.exe` process tree loopback)
   - `A3` — Other System Audio (Game & Discord excluded)
