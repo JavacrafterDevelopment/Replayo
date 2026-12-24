@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
-use craft::gpu::startup::{self, Mode};
+use craft::gpu::startup::{self as graphics_startup, Mode};
 use craft::platform::logs::{AppLogger, Filter, LogNames};
 use eframe::egui_wgpu::WgpuSetup;
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
@@ -177,7 +177,7 @@ fn main() -> eframe::Result {
             Box::new(move |cc| Ok(Box::new(create_replayo_app(cc, run_settings, started_with)))),
         ) {
             Ok(()) => return Ok(()),
-            Err(err) if startup::is_graphics_failure(&err) => {
+            Err(err) if graphics_startup::is_graphics_failure(&err) => {
                 log::warn!("Graphics mode {} failed on startup: {err}", mode.name());
                 craft::platform::logs::crash::record(&format!(
                     "Graphics mode {} failed on startup: {err}",
@@ -307,7 +307,7 @@ fn build_native_options(mode: Mode) -> eframe::NativeOptions {
         ..Default::default()
     };
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        startup::apply(setup, mode);
+        graphics_startup::apply(setup, mode);
         let base_desc = setup.device_descriptor.clone();
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_desc(adapter);

@@ -18,7 +18,7 @@ pub struct UninstallArgs {
     /// Called by the MSI CustomAction during direct `msiexec /x`: cleans user app data and
     /// runtime state without invoking `msiexec` again or deleting clips.
     pub cleanup_only: bool,
-    /// Running as the elevated temporary copy in `%TEMP%` so `INSTALLFOLDER` can be deleted.
+    /// Running as the temporary copy in `%TEMP%` so `INSTALLFOLDER` can be deleted.
     pub elevated_temp: bool,
     /// Explicitly delete saved clips/projects (only ever true when user confirms in UI or flag).
     pub delete_clips: bool,
@@ -241,15 +241,13 @@ fn infer_install_dir() -> Option<PathBuf> {
             return Some(parent.to_path_buf());
         }
     }
-    if let Ok(pf) = std::env::var("ProgramFiles")
-        && let Some(pf_path) = non_empty_path(&pf)
-    {
-        let candidate = pf_path.join("Replayo");
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
+    // Versions up to 0.3.2 are in Program Files.
+    let program_files = std::env::var("ProgramFiles").ok().and_then(|pf| non_empty_path(&pf));
+    [dirs::data_local_dir().map(|local| local.join("Programs")), program_files]
+        .into_iter()
+        .flatten()
+        .map(|programs| programs.join("Replayo"))
+        .find(|dir| dir.exists())
 }
 
 /// Validates that `path` is safe to remove as a Replayo app/install folder (never a root or OS dir).
