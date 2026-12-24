@@ -101,26 +101,23 @@ function Open($name) {
   (Get-Process Replayo | ? { $_.MainWindowTitle -eq "Replayo" } | Select-Object -First 1).MainWindowHandle
 }
 function Close-It { Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 5; Get-Process Replayo -EA 0 | Stop-Process -Force }
-$h = Open
-[Drag]::Place($h, 1000, 640); Measure-Drag "library, on screen" $h
-[Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "library, over the edge" $h
-[Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 20
-Measure-Drag "editor, on screen" $h
-Shot "editor"
-Close-It
-$env:RUST_LOG = "info,eframe=trace,egui_winit=trace,winit=trace"
-$h = Open
-[Drag]::Place($h, 1000, 640); "at " + (Get-Date -Format HH:mm:ss.fff); Measure-Drag "traced, on screen" $h; "at " + (Get-Date -Format HH:mm:ss.fff)
-[Drag]::PlaceAt($h, 1500, 10, 1000, 640); "at " + (Get-Date -Format HH:mm:ss.fff); Measure-Drag "traced, over the edge" $h; "at " + (Get-Date -Format HH:mm:ss.fff)
-Copy-Item "$data\logs\replayo.log" traced.log
-Close-It
-$l = Get-Content traced.log
-"lines: $($l.Count)"
-$last = ""; $n = 0
-foreach ($x in $l) {
-  $m = $x.Substring([Math]::Min(24, $x.Length)); if ($m.Length -gt 230) { $m = $m.Substring(0, 230) }
-  if ($m -eq $last) { $n++; continue }
-  if ($n) { "T   ... $n more" }; $n = 0; $last = $m
-  "T " + $x.Substring([Math]::Min(11, $x.Length), [Math]::Min(13, [Math]::Max(0, $x.Length - 11))) + $m
+foreach ($way in "none", "a", "b") {
+  $env:REPLAYO_DRAG = $way
+  $h = Open
+  [Drag]::Place($h, 1000, 640); Measure-Drag "way $way, library, on screen" $h
+  [Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "way $way, library, over the edge" $h
+  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 16
+  Measure-Drag "way $way, editor, on screen" $h
+  [Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "way $way, editor, over the edge" $h
+  if ($way -ne "none") { [Drag]::Place($h, 1000, 640); Shot "way-$way" }
+  Close-It
 }
+gh release download v0.3.3 -p Replayo-windows-x64.zip -O r033.zip; Expand-Archive r033.zip old033
+$New = "old033"
+$h = Open
+[Drag]::Place($h, 1000, 640); Measure-Drag "0.3.3, library, on screen" $h
+[Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "0.3.3, library, over the edge" $h
+[Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 16
+Measure-Drag "0.3.3, editor, on screen" $h
+Close-It
 exit 0

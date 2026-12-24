@@ -2,7 +2,6 @@
 //! help, but asks for each step on the thread that draws, so every picture drawn during a drag
 //! makes the window trail the pointer.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use egui::Pos2;
@@ -16,10 +15,18 @@ const REFRESH_IN_MOTION: Duration = Duration::from_millis(500);
 /// otherwise draw everything again for every step of a drag.
 pub fn draw_nothing_for_moves(ctx: &egui::Context) {
     ctx.set_window_move_needs_pass(false);
-    if std::env::var_os("REPLAYO_NO_GATE").is_some() {
-        return;
+}
+
+/// Has Windows keep the picture of the window during a drag, also of what was past the edge of the
+/// screen.
+#[cfg(windows)]
+pub fn keep_picture_while_dragged(cc: &eframe::CreationContext<'_>) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = cc.window_handle()
+        && let RawWindowHandle::Win32(window) = handle.as_raw()
+    {
+        replayo_capture::window_drag::keep_picture_while_dragged(window.hwnd.get());
     }
-    ctx.set_pointer_move_gate(Some(Arc::new(|_, _, from, to| from != Some(to))));
 }
 
 /// Notices from one picture to the next that the window is being dragged.

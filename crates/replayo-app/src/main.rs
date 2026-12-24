@@ -375,6 +375,8 @@ fn create_replayo_app(
 ) -> ReplayoApp {
     install_replayo_themes(&cc.egui_ctx, settings.theme);
     window_motion::draw_nothing_for_moves(&cc.egui_ctx);
+    #[cfg(windows)]
+    window_motion::keep_picture_while_dragged(cc);
 
     let wake = cc.egui_ctx.clone();
     let (files_service, panels) =
@@ -557,16 +559,6 @@ impl eframe::App for ReplayoApp {
         }
         craft::ui::shell::embed::logic(ctx, || craft::ui::shell::embed::CloseDecision::Close);
         self.motion.request_live_refresh(ctx);
-        // TEMPORARY
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static LAST: AtomicU64 = AtomicU64::new(0);
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
-            let gap = now.saturating_sub(LAST.swap(now, Ordering::Relaxed));
-            let causes: Vec<String> = ctx.repaint_causes().iter().map(|c| c.to_string()).collect();
-            let events = ctx.input(|i| i.raw.events.iter().map(|e| format!("{e:?}").chars().take(60).collect::<String>()).collect::<Vec<_>>());
-            log::info!("PASS gap {} us place {:?} causes {causes:?} events {events:?}", gap, ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)));
-        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

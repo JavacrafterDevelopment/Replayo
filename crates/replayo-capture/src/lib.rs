@@ -15,6 +15,8 @@ pub mod system_info;
 mod thread_priority;
 pub mod video_capture;
 mod video_pipeline;
+#[cfg(windows)]
+pub mod window_drag;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
