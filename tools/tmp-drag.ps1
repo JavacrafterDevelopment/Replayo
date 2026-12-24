@@ -59,7 +59,7 @@ function Shot($name) {
   for ($i = 0; $i -lt $s.Length; $i += 4000) { "B64 " + $s.Substring($i, [Math]::Min(4000, $s.Length - $i)) }
   "SHOT-END $name"
 }
-function Measure-Drag($what, $h) { 1..3 | % { "RESULT {0,-34} {1}" -f $what, [Drag]::Run($h, 3000) } }
+function Measure-Drag($what, $h) { 1..2 | % { "RESULT {0,-34} {1}" -f $what, [Drag]::Run($h, 3000) } }
 function Try-Copy($name, $dir, $buffer) {
   $exe = (Get-ChildItem $dir -Recurse -Filter Replayo.exe | Select-Object -First 1).FullName
   $data = Join-Path (Split-Path $exe) "data"
@@ -88,12 +88,22 @@ function Try-Copy($name, $dir, $buffer) {
   Get-Process Replayo -EA 0 | Stop-Process -Force
   Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "Window drawn by|did not react|graphics mode|Showing|closed" | Select-Object -Last 14
 }
-$n = Start-Process notepad -PassThru; Start-Sleep 5
-$h = (Get-Process -Name notepad | ? MainWindowHandle | Select-Object -First 1).MainWindowHandle
-if ($h) { [Drag]::Place($h, 1000, 640); Measure-Drag "Notepad" $h }
-Get-Process notepad -EA 0 | Stop-Process -Force
-foreach ($buffer in $false, $true) {
-  if ($Old) { Try-Copy "0.3.3" $Old $buffer }
-  if ($New) { Try-Copy "changed" $New $buffer }
+Remove-Item Env:REPLAYO_NO_GATE -EA 0
+Try-Copy "gate" $New $false
+$log = (Get-ChildItem $New -Recurse -Filter replayo.log | Select-Object -First 1).FullName
+Copy-Item $log gate.log
+$env:REPLAYO_NO_GATE = "1"
+Try-Copy "nogate" $New $false
+Copy-Item $log nogate.log
+Remove-Item Env:REPLAYO_NO_GATE
+Try-Copy "gate" $New $true
+foreach ($f in "gate.log", "nogate.log") {
+  "=== $f"
+  $l = Get-Content $f | Select-String "PASS|Showing"
+  "passes: $($l.Count)"
+  $e = ($l | Select-String "Showing Editor" | Select-Object -Last 1).LineNumber
+  $at = [Array]::FindIndex([string[]]$l, [Predicate[string]]{ param($x) $x -match "Showing Editor" })
+  "--- before the editor"; $l[[Math]::Max(0, $at - 90)..($at)] | % { $_.Line.Substring(0, [Math]::Min(420, $_.Line.Length)) }
+  "--- end"; $l | Select-Object -Last 70 | % { $_.Line.Substring(0, [Math]::Min(420, $_.Line.Length)) }
 }
 exit 0

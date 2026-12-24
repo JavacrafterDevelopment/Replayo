@@ -8,18 +8,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
 jobs:
-  released:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Drag 0.3.3
-        shell: pwsh
-        timeout-minutes: 12
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          gh release download v0.3.3 -p Replayo-windows-x64.zip
-          Expand-Archive Replayo-windows-x64.zip old
-          pwsh -NoProfile -File tools/tmp-drag.ps1 -Old old
   changed:
     runs-on: windows-latest
     env:
@@ -32,15 +20,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p replayo-app --bin Replayo
-      - run: cargo test --release --locked -p replayo-app --bin Replayo window_motion
       - name: Drag both
         shell: pwsh
         timeout-minutes: 15
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           gh release download v0.3.3 -p Replayo-windows-x64.zip
-          Expand-Archive Replayo-windows-x64.zip old
-          Copy-Item old new -Recurse
+          Expand-Archive Replayo-windows-x64.zip new
           $exe = Get-ChildItem new -Recurse -Filter Replayo.exe | Select-Object -First 1
           Copy-Item target/release/Replayo.exe $exe.FullName -Force
-          pwsh -NoProfile -File tools/tmp-drag.ps1 -Old old -New new
+          pwsh -NoProfile -File tools/tmp-drag.ps1 -New new
