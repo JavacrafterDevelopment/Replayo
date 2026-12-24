@@ -13,8 +13,10 @@ public static class Drag {
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint a, uint b, IntPtr c, uint d);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint p);
-  static Drag() { SetProcessDPIAware(); timeBeginPeriod(1); }
+  static Drag() { SetProcessDPIAware(); timeBeginPeriod(1); SystemParametersInfo(0x25, 1, IntPtr.Zero, 0); }
   public static void Place(IntPtr h, int w, int t) { ShowWindow(h, 9); SetWindowPos(h, IntPtr.Zero, 10, 10, w, t, 0x40); SetForegroundWindow(h); Thread.Sleep(700); }
   public static void Click(IntPtr h, int x, int y) { RECT r; GetWindowRect(h, out r); SetCursorPos(r.L + x, r.T + y); Thread.Sleep(80); mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(60); mouse_event(4,0,0,0,UIntPtr.Zero); Thread.Sleep(150); }
   // Drags by the title bar for `ms`, one mouse step every 4 ms, and samples how far the window is behind the pointer.
@@ -29,7 +31,7 @@ public static class Drag {
       n++; next += 4;
       // to and fro over 300 px, 1.25 px a millisecond
       double phase = (n * 5) % 600; int x = gx + (int)(phase < 300 ? phase : 600 - phase); int y = gy + (n % 2);
-      SetCursorPos(x, y);
+      SetCursorPos(x, y); mouse_event(1, 0, 0, 0, UIntPtr.Zero);
       while (clock.Elapsed.TotalMilliseconds < next) {
         GetWindowRect(h, out r); double now = clock.Elapsed.TotalMilliseconds;
         if (r.L != lastL) { if (moves > 0) gaps.Add(now - lastMove); lastMove = now; lastL = r.L; moves++; }
@@ -40,7 +42,7 @@ public static class Drag {
     }
     mouse_event(4,0,0,0,UIntPtr.Zero); Thread.Sleep(300);
     lag.Sort(); gaps.Sort();
-    if (gaps.Count == 0) return "the window did not move";
+    if (gaps.Count == 0) { GetWindowRect(h, out r); return "the window did not move; now at " + r.L + "," + r.T + "; dragged from " + gx + "," + gy; }
     double secs = clock.Elapsed.TotalSeconds;
     return String.Format("steps/s {0,4:0}   behind pointer px: mean {1,5:0.0} p95 {2,4:0} max {3,4:0}   time between steps ms: median {4,5:0.0} p95 {5,5:0.0} max {6,5:0}",
       moves / secs, lag.Average(), lag[(int)(lag.Count * .95)], lag.Last(), gaps[gaps.Count / 2], gaps[(int)(gaps.Count * .95)], gaps.Last());
