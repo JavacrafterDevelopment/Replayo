@@ -16,7 +16,7 @@ use filmcraft_ui_egui::{GpuUnavailable, PreparedGpu, prepare_gpu};
 /// The main thread of a Windows program has 1 MB unless told otherwise. Shader compilers need more.
 const BUILD_STACK: usize = 32 << 20;
 /// How long a driver may take to fault on work it has already accepted.
-const SETTLE: Duration = Duration::from_secs(5);
+pub const SETTLE: Duration = Duration::from_secs(5);
 
 pub type Prepared = Result<PreparedGpu, GpuUnavailable>;
 
@@ -28,15 +28,17 @@ pub fn build(render_state: RenderState, mark: MarkHeld, ctx: egui::Context) -> R
         .stack_size(BUILD_STACK)
         .spawn(move || {
             let started = std::time::Instant::now();
+            log::info!("The graphics driver starts building the editor's shaders");
             let prepared = prepare_gpu(render_state);
-            log::info!(
-                "Editor graphics {} after {} ms",
-                if prepared.is_ok() { "ready" } else { "unavailable" },
-                started.elapsed().as_millis()
-            );
+            let took = started.elapsed().as_millis();
+            match &prepared {
+                Ok(_) => log::info!("Editor graphics ready after {took} ms"),
+                Err(err) => log::warn!("Editor graphics unavailable after {took} ms: {err:?}"),
+            }
             let _ = tx.send(prepared);
             ctx.request_repaint();
             mark.settle();
+            log::info!("The graphics card still works some seconds after starting the editor");
         });
     if let Err(err) = spawned {
         log::warn!("Editor graphics not started: {err}");

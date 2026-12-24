@@ -2,9 +2,10 @@
 //!
 //! Features:
 //! - Launched from Windows Settings -> Apps -> Installed Apps (Remove Apps), Start Menu,
-//!   `C:\Program Files\Replayo\Replayo-Uninstaller.exe`, or Replayo Settings.
-//! - Copies itself to `%TEMP%` and elevates via UAC (`runas`) while preserving the original
-//!   user's AppData & Documents\Replayo paths so the install directory can be removed cleanly.
+//!   `%LOCALAPPDATA%\Programs\Replayo\Replayo-Uninstaller.exe`, or Replayo Settings.
+//! - Copies itself to `%TEMP%` so the install directory can be removed cleanly. It asks for
+//!   administrator permission (`runas`) only if a copy from version 0.3.2 or earlier, which was
+//!   installed for all users, is still there, and then keeps using the original user's folders.
 //! - Removes the MSI package, program files, shortcuts, registry entries, settings, logs,
 //!   caches, and FilmCraft autosave data.
 //! - Preserves saved clips, recordings, and projects unless the user explicitly checks
@@ -129,7 +130,7 @@ mod win {
                 show_message_box(
                     HWND::default(),
                     "Replayo Uninstaller",
-                    &format!("Could not start the Replayo uninstaller with administrator permissions:\n\n{err}"),
+                    &format!("The Replayo uninstaller could not start:\n\n{err}"),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -185,8 +186,19 @@ mod win {
         ok && elev.TokenIsElevated != 0
     }
 
+    /// Versions up to 0.3.2 were installed for all users, and only an administrator may remove them.
+    fn needs_administrator() -> bool {
+        !is_process_elevated()
+            && read_reg_string(
+                HKEY_LOCAL_MACHINE,
+                "Software\\JavacrafterDevelopment\\Replayo",
+                "ProductCode",
+            )
+            .is_some()
+    }
+
     fn needs_temp_relaunch(targets: &UninstallTargets) -> bool {
-        if !is_process_elevated() {
+        if needs_administrator() {
             return true;
         }
         let Ok(exe) = std::env::current_exe() else {
@@ -225,7 +237,7 @@ mod win {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let verb = to_wide(if is_process_elevated() { "open" } else { "runas" });
+        let verb = to_wide(if needs_administrator() { "runas" } else { "open" });
         let file = to_wide(&temp_exe.to_string_lossy());
         let param_w = to_wide(&params);
 
@@ -242,7 +254,7 @@ mod win {
         };
         if (res.0 as isize) <= 32 {
             let _ = fs::remove_file(&temp_exe);
-            return Err("Administrator elevation was cancelled or failed.".to_owned());
+            return Err("Windows did not start it, or permission was not given.".to_owned());
         }
         Ok(())
     }
@@ -439,6 +451,10 @@ mod win {
             "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
             "Replayo",
         );
+        delete_reg_tree(
+            HKEY_CURRENT_USER,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Replayo",
+        );
     }
 
     fn cleanup_all_registry() {
@@ -573,7 +589,7 @@ mod win {
             .as_deref()
             .map(Path::display)
             .map(|d| d.to_string())
-            .unwrap_or_else(|| "C:\\Program Files\\Replayo".to_owned());
+            .unwrap_or_else(|| "%LOCALAPPDATA%\\Programs\\Replayo".to_owned());
         let data_str = targets
             .local_app_data
             .as_deref()

@@ -84,6 +84,7 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File tools/package-portable.ps1 `
             -BinaryPath "target/x86_64-pc-windows-msvc/release/Replayo.exe" `
+            -UninstallerPath "target/x86_64-pc-windows-msvc/release/Replayo-Uninstaller.exe" `
             -OutDir "dist" `
             -Version "${{ steps.meta.outputs.version }}"
 

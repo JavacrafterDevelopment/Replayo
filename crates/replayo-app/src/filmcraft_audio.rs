@@ -150,7 +150,7 @@ where
             if buf.len() > 1_048_576 || scratch.try_reserve(buf.len().saturating_sub(scratch.len())).is_err() {
                 buf.fill(T::EQUILIBRIUM);
                 if !health.failed.swap(true, Ordering::SeqCst) {
-                    eprintln!("filmcraft: unable to allocate the audio conversion buffer");
+                    log::error!("unable to allocate the audio conversion buffer");
                 }
                 return;
             }
@@ -492,7 +492,7 @@ fn render(fill: &Mutex<Fill>, buf: &mut [f32], channels: usize, played: &AtomicU
     if health.failed.load(Ordering::SeqCst) || catch_unwind(AssertUnwindSafe(|| (*guard)(buf, channels))).is_err() {
         buf.fill(0.0);
         if !health.failed.swap(true, Ordering::SeqCst) {
-            eprintln!("filmcraft: the audio mixer failed; playing without sound");
+            log::error!("the audio mixer failed; playing without sound");
         }
         return;
     }
@@ -506,7 +506,7 @@ fn stream_error(health: &Health, e: cpal::Error) {
         _ => health.errored.store(true, Ordering::SeqCst),
     }
     if !health.reported.swap(true, Ordering::SeqCst) {
-        eprintln!("filmcraft: audio stream error: {e}");
+        log::warn!("audio stream error: {e}");
     }
 }
 
@@ -527,6 +527,7 @@ impl AudioOut for CpalOut {
         let fill = Arc::new(Mutex::new(fill));
         self.open(fill.clone(), None)?;
         self.fill = Some(fill);
+        log::debug!("Playback starts at {} Hz, {} channels", self.rate, self.channels);
         Ok(self.rate)
     }
     fn stop(&mut self) {

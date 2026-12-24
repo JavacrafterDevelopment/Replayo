@@ -439,14 +439,14 @@ fn show_filter_toolbar(
                     }),
             )
             .fill(if active {
-                pal.accent_violet
+                pal.accent
             } else {
                 pal.bg_card
             })
             .stroke(Stroke::new(
                 1.0,
                 if active {
-                    pal.accent_violet
+                    pal.accent
                 } else {
                     pal.border_subtle
                 },
@@ -550,7 +550,7 @@ fn show_clip_card(
     show_picture_buttons(ui, state, clip, picture, hovered, action);
     show_footer(ui, state, clip, footer, action);
 
-    let border = if hovered { pal.accent_violet } else { pal.border_subtle };
+    let border = if hovered { pal.accent_text } else { pal.border_subtle };
     ui.painter().rect_stroke(card, CARD_ROUNDING, Stroke::new(1.0, border), StrokeKind::Inside);
 }
 
@@ -561,7 +561,7 @@ fn cover_uv(source: Vec2, target: Vec2) -> Rect {
     Rect::from_center_size(Pos2::new(0.5, 0.5), shown.min(Vec2::splat(1.0)))
 }
 
-const ON_PICTURE: Color32 = Color32::from_rgba_premultiplied(9, 10, 13, 205);
+const ON_PICTURE: Color32 = Color32::from_rgba_premultiplied(10, 10, 11, 205);
 
 fn draw_picture(
     ui: &Ui,
@@ -599,7 +599,7 @@ fn draw_picture(
             Align2::CENTER_CENTER,
             waiting,
             FontId::proportional(12.5),
-            Color32::from_rgb(165, 177, 200),
+            Color32::from_rgb(180, 180, 185),
         );
     }
 
@@ -618,7 +618,7 @@ fn draw_picture(
         painter.rect_filled(
             line.with_max_x(line.left() + line.width() * t),
             0.0,
-            pal.accent_violet,
+            pal.accent_text,
         );
     }
 }
@@ -674,7 +674,7 @@ fn picture_button(ui: &Ui, rect: Rect, id: Id, name: &'static str) -> Response {
         .interact(rect, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    let fill = if resp.hovered() { Color32::from_rgb(62, 66, 80) } else { ON_PICTURE };
+    let fill = if resp.hovered() { Color32::from_rgb(68, 68, 72) } else { ON_PICTURE };
     ui.painter().rect_filled(rect, 6.0, fill);
     resp
 }
@@ -767,7 +767,7 @@ fn show_rename(
     let pal = palette(ui.ctx());
     let cancel = ui.add(small_action("Cancel", pal.text_secondary, pal.bg_elevated)).clicked()
         || ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let save = ui.add(small_action("Save", Color32::WHITE, pal.accent_violet)).clicked();
+    let save = ui.add(small_action("Save", Color32::WHITE, pal.accent)).clicked();
     let Some((_, title)) = state.rename_target.as_mut() else {
         return;
     };
@@ -844,7 +844,7 @@ fn show_details(
         .on_hover_text("Edit in FilmCraft");
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Edit"));
     let (fill, color) = if resp.hovered() {
-        (pal.accent_violet, Color32::WHITE)
+        (pal.accent, Color32::WHITE)
     } else {
         (pal.bg_card_alt, pal.text_primary)
     };
@@ -874,7 +874,7 @@ fn draw_pencil(ui: &Ui, center: Pos2, color: Color32) {
 /// A colored tile with the game's initial, in a color of its own for each game.
 fn draw_game_icon(ui: &Ui, rect: Rect, game: &str, pal: ThemePalette) {
     let colors = [
-        pal.accent_violet,
+        pal.accent,
         pal.accent_crimson,
         pal.accent_green,
         pal.accent_discord,
@@ -932,7 +932,7 @@ fn show_empty_library_card(
                                 .strong()
                                 .color(Color32::WHITE),
                         )
-                        .fill(pal.accent_violet)
+                        .fill(pal.accent)
                         .corner_radius(CornerRadius::same(8)),
                     )
                     .clicked()

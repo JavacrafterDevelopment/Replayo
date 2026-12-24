@@ -1,16 +1,17 @@
 //! Cohesive embedded FilmCraft multi-track timeline editor panel inside Replayo.
 
+use std::time::Instant;
+
 use egui::{Button, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use filmcraft_ui_egui::FilmcraftApp;
 use replayo_core::bundle::open_clip_in_filmcraft_session;
-use replayo_core::library::{AudioStemKind, ClipEntry};
+use replayo_core::library::{AudioStemKind, ClipEntry, VIDEO_TRACK_NAME};
 
 use crate::theme::{palette, pill_badge};
 
 #[derive(Default)]
 pub struct EditorHostState {
     pub active_clip: Option<ClipEntry>,
-    pub status_banner: Option<String>,
 }
 
 pub enum EditorAction {
@@ -24,14 +25,11 @@ pub fn load_clip_into_filmcraft(
     editor: &mut EditorHostState,
     clip: ClipEntry,
 ) -> Result<(), String> {
+    let started = Instant::now();
+    log::info!("Loading {} into FilmCraft", clip.folder.display());
     open_clip_in_filmcraft_session(&mut filmcraft.session, &clip)?;
     filmcraft.sync_after_replayo_open();
-    editor.status_banner = Some(format!(
-        "Loaded {} ({}) with {} audio track(s)",
-        clip.title,
-        clip.game_name,
-        clip.stems.len()
-    ));
+    log::info!("The clip is in FilmCraft after {} ms", started.elapsed().as_millis());
     editor.active_clip = Some(clip);
     Ok(())
 }
@@ -68,18 +66,15 @@ pub fn show_editor_view(
                             .color(pal.text_primary),
                     );
                     ui.add_space(6.0);
-                    pill_badge(ui, "V1 GAME", pal.accent_violet);
-                    for stem in &clip.stems {
-                        if stem.kind == AudioStemKind::Discord && !stem.has_audio {
-                            continue;
-                        }
+                    pill_badge(ui, VIDEO_TRACK_NAME, pal.accent_text);
+                    for (index, stem) in clip.stems.iter().enumerate() {
                         let color = match stem.kind {
                             AudioStemKind::Game => pal.accent_cyan,
                             AudioStemKind::Discord => pal.accent_discord,
                             AudioStemKind::Other => pal.accent_amber,
                             AudioStemKind::Microphone => pal.accent_green,
                         };
-                        pill_badge(ui, stem.kind.short_badge(), color);
+                        pill_badge(ui, &stem.kind.track_name(index), color);
                     }
                 } else {
                     ui.label(
@@ -115,9 +110,6 @@ pub fn show_editor_view(
                             .clicked()
                     {
                         action = Some(EditorAction::ReloadCurrentClip);
-                    }
-                    if let Some(msg) = &editor.status_banner {
-                        ui.label(RichText::new(msg).size(11.5).color(pal.text_muted));
                     }
                 });
             });

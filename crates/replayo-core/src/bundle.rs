@@ -1,4 +1,6 @@
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -6,18 +8,21 @@ use filmcraft_engine::Session;
 use filmcraft_project::{Label, SequenceSettings, Track, TrackKind};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
 
-use crate::library::{AudioStemKind, ClipEntry};
+use crate::library::{AudioStemKind, ClipEntry, VIDEO_TRACK_NAME};
 
 /// Opens an existing FilmCraft `.fcproj` for `clip` if present, or constructs a cohesive
 /// multi-track project directly in `session` with:
-/// - `V1`: Game Video (`clip.mp4` video stream only)
-/// - `A1`: Game Audio (`game.wav`)
-/// - `A2`: Discord (`discord.wav`)
-/// - `A3`: Other Audio (`other.wav`)
-/// - `A4`: Microphone (`mic.wav`)
+/// - `V1 - Game Video` (`clip.mp4` video stream only)
+/// - `A1 - Game Audio` (`game.wav`)
+/// - `A2 - Voice Chat` (`discord.wav`)
+/// - `A3 - Other Sounds` (`other.wav`)
+/// - `A4 - Mic Input` (`mic.wav`)
+///
+/// The numbers follow the tracks, so a clip without voice chat has its microphone on A3.
 pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -> Result<(), String> {
     if clip.fcproj_path.exists() {
-        return session
+        log::info!("Opening the clip's project {}", clip.fcproj_path.display());
+        session
             .execute(
                 "file.open",
                 json!({
@@ -25,10 +30,12 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
                     "force": true,
                 }),
             )
-            .map(|_| ())
-            .map_err(|e| format!("failed to open {}: {e}", clip.fcproj_path.display()));
+            .map_err(|e| format!("failed to open {}: {e}", clip.fcproj_path.display()))?;
+        rename_old_tracks(session);
+        return Ok(());
     }
 
+    log::info!("Making a project for {}", clip.video_path.display());
     session
         .execute(
             "file.newProject",
@@ -43,10 +50,9 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
 
     let mut imported_stems = Vec::new();
     for stem in &clip.stems {
-        if stem.path.exists()
-            && let Ok(item_id) = import_single_file(session, &stem.path.to_string_lossy())
-        {
-            imported_stems.push((stem.kind, stem.track_name.clone(), item_id));
+        match import_single_file(session, &stem.path.to_string_lossy()) {
+            Ok(item_id) => imported_stems.push((stem.kind, item_id)),
+            Err(err) => log::warn!("The clip opens without its {} track: {err}", stem.kind.display_name()),
         }
     }
 
@@ -88,16 +94,17 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
         .ok_or_else(|| "failed to place video clip on V1".to_string())?;
     v_item.label = Label::Iris;
     v_item.scale_to_frame = true;
+    v_item.name = VIDEO_TRACK_NAME.into();
 
     let mut audio_placements = Vec::new();
     if imported_stems.is_empty() {
         // Adopted standalone video file: place its embedded audio stream on A1.
         if let Some(mut a_item) = project.make_track_item(video_item_id, TrackKind::Audio, Tick::ZERO, v_range, fps) {
             a_item.label = Label::Cerulean;
-            audio_placements.push((0usize, "Clip Audio".to_string(), Label::Cerulean, a_item));
+            audio_placements.push((0usize, "A1 - Clip Audio".to_string(), Label::Cerulean, a_item));
         }
     } else {
-        for (idx, (kind, track_name, item_id)) in imported_stems.iter().enumerate() {
+        for (idx, (kind, item_id)) in imported_stems.iter().enumerate() {
             let a_dur = project
                 .item(*item_id)
                 .map(|it| it.duration())
@@ -107,8 +114,9 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
             if let Some(mut a_item) = project.make_track_item(*item_id, TrackKind::Audio, Tick::ZERO, a_range, fps) {
                 let label = stem_label(*kind);
                 a_item.label = label;
+                let track_name = kind.track_name(idx);
                 a_item.name = track_name.clone();
-                audio_placements.push((idx, track_name.clone(), label, a_item));
+                audio_placements.push((idx, track_name, label, a_item));
             }
         }
     }
@@ -123,7 +131,7 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
 
     if let Some(seq) = project.sequence_mut(seq_id) {
         if let Some(v1) = seq.video_tracks.get_mut(0) {
-            v1.name = "Game Video".into();
+            v1.name = VIDEO_TRACK_NAME.into();
             v1.label = Some(Label::Iris);
             v1.items.push(v_item);
         }
@@ -154,22 +162,66 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
             "path": clip.fcproj_path.to_string_lossy(),
         }),
     );
-    if save_res.is_ok() {
-        session.saved_revision = session.revision;
+    match save_res {
+        Ok(_) => session.saved_revision = session.revision,
+        Err(err) => log::warn!("The clip's project was not saved to {}: {err}", clip.fcproj_path.display()),
     }
     Ok(())
+}
+
+/// Gives the tracks of a project from an older version the names new projects have. Tracks the user
+/// named keep their names.
+fn rename_old_tracks(session: &mut Session) {
+    const KINDS: [AudioStemKind; 4] = [
+        AudioStemKind::Game,
+        AudioStemKind::Discord,
+        AudioStemKind::Other,
+        AudioStemKind::Microphone,
+    ];
+    let Some(seq_id) = session.state.active_sequence else {
+        return;
+    };
+    let old_name = |name: &str| KINDS.into_iter().find(|k| k.old_track_name() == name);
+    let is_old = session.project.sequence(seq_id).is_some_and(|seq| {
+        seq.video_tracks.iter().any(|t| t.name == "Game Video")
+            || seq.audio_tracks.iter().any(|t| old_name(&t.name).is_some())
+    });
+    if !is_old {
+        return;
+    }
+    let Some(seq) = Arc::make_mut(&mut session.project).sequence_mut(seq_id) else {
+        return;
+    };
+    if let Some(v1) = seq.video_tracks.first_mut().filter(|t| t.name == "Game Video") {
+        v1.name = VIDEO_TRACK_NAME.into();
+    }
+    for (index, track) in seq.audio_tracks.iter_mut().enumerate() {
+        let Some(kind) = old_name(&track.name) else {
+            continue;
+        };
+        track.name = kind.track_name(index);
+        for item in track.items.iter_mut().filter(|i| i.name == kind.old_track_name()) {
+            item.name = track.name.clone();
+        }
+    }
+    session.revision += 1;
+    session.saved_revision = session.revision;
 }
 
 fn stem_label(kind: AudioStemKind) -> Label {
     match kind {
         AudioStemKind::Game => Label::Cerulean,
-        AudioStemKind::Discord => Label::Violet,
+        AudioStemKind::Discord => Label::Blue,
         AudioStemKind::Other => Label::Teal,
         AudioStemKind::Microphone => Label::Mango,
     }
 }
 
 fn import_single_file(session: &mut Session, path: &str) -> Result<filmcraft_project::ItemId, String> {
+    let started = Instant::now();
+    if !Path::new(path).exists() {
+        return Err(format!("{path} is missing"));
+    }
     let val = session
         .execute("file.import", json!({ "paths": [path] }))
         .map_err(|e| format!("failed to import {path}: {e}"))?;
@@ -189,6 +241,7 @@ fn import_single_file(session: &mut Session, path: &str) -> Result<filmcraft_pro
                 .unwrap_or("FilmCraft returned no item id");
             format!("failed to import {path}: {reason}")
         })?;
+    log::debug!("Imported {path} in {} ms", started.elapsed().as_millis());
     Ok(id)
 }
 
@@ -287,15 +340,30 @@ mod tests {
             panic!("active item should be a sequence");
         };
         assert_eq!(seq.video_tracks.len(), 1);
-        assert_eq!(seq.video_tracks[0].name, "Game Video");
+        assert_eq!(seq.video_tracks[0].name, "V1 - Game Video");
         assert_eq!(seq.video_tracks[0].items.len(), 1);
         assert_eq!(seq.audio_tracks.len(), 4);
-        assert_eq!(seq.audio_tracks[0].name, "Game Audio");
-        assert_eq!(seq.audio_tracks[1].name, "Discord");
-        assert_eq!(seq.audio_tracks[2].name, "Other Audio");
-        assert_eq!(seq.audio_tracks[3].name, "Microphone");
+        assert_eq!(seq.audio_tracks[0].name, "A1 - Game Audio");
+        assert_eq!(seq.audio_tracks[1].name, "A2 - Voice Chat");
+        assert_eq!(seq.audio_tracks[2].name, "A3 - Other Sounds");
+        assert_eq!(seq.audio_tracks[3].name, "A4 - Mic Input");
         assert!(seq.audio_tracks.iter().all(|t| t.items.len() == 1));
         assert!(clip.fcproj_path.exists());
+
+        // A project from an older version, in which the user renamed one track.
+        let seq = Arc::make_mut(&mut session.project).sequence_mut(seq_id).unwrap();
+        seq.video_tracks[0].name = "Game Video".into();
+        for (track, name) in seq.audio_tracks.iter_mut().zip(["Game Audio", "Friends", "Other Audio", "Microphone"]) {
+            track.name = name.into();
+        }
+        session.revision += 1;
+        session.execute("file.save", json!({})).unwrap();
+        open_clip_in_filmcraft_session(&mut session, &clip).unwrap();
+        let seq = session.project.sequence(session.state.active_sequence.unwrap()).unwrap();
+        assert_eq!(seq.video_tracks[0].name, "V1 - Game Video");
+        let names: Vec<&str> = seq.audio_tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["A1 - Game Audio", "Friends", "A3 - Other Sounds", "A4 - Mic Input"]);
+        assert!(!session.is_dirty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

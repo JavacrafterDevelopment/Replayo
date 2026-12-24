@@ -181,7 +181,11 @@ pub fn output_path(ex: &ExportUi) -> String {
 /// Engine params for the current settings (`file.exportMedia` / `export.queue.add`).
 pub fn export_params(app: &FilmcraftApp) -> Value {
     let ex = &app.ui.export;
-    let mut p = json!({"path": output_path(ex), "settings": settings_json(&ex.settings), "range": ex.range});
+    let mut path = output_path(ex);
+    if ex.location_uses_default {
+        path = filmcraft_engine::export_tools::unused_output_path(&app.session, &path, ex.settings.format);
+    }
+    let mut p = json!({"path": path, "settings": settings_json(&ex.settings), "range": ex.range});
     if ex.range == "custom" {
         p["startSeconds"] = json!(ex.custom_start);
         p["endSeconds"] = json!(ex.custom_end);

@@ -7,6 +7,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
 
 use craft::dialogs::service::FilePanels;
 use eframe::egui_wgpu::RenderState;
@@ -14,9 +15,10 @@ use filmcraft_engine::Session;
 use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_engine::settings::MemoryPrefs;
 use filmcraft_ui_egui::FilmcraftApp;
-use replayo_core::settings::{ReplayoSettings, ThemePreference, app_data_dir};
+use replayo_core::settings::{ReplayoSettings, ThemePreference, app_data_dir, exports_dir};
 
 use crate::editor_graphics::{self, Prepared, StartMark};
+use crate::job_log::JobLog;
 use crate::{
     encoder_check, filmcraft_audio, filmcraft_audio_in, local_offset, register_gpu_frame_renderer,
     theme_mode_str,
@@ -42,6 +44,7 @@ pub struct FilmcraftHost {
     graphics_mark: StartMark,
     /// The editor may use the graphics card in this run.
     uses_graphics: bool,
+    jobs: JobLog,
 }
 
 /// What the first visit to the editor found out.
@@ -61,6 +64,7 @@ impl FilmcraftHost {
             graphics: None,
             graphics_mark: StartMark::new(app_data_dir().join("editor-graphics-start")),
             uses_graphics: false,
+            jobs: JobLog::default(),
         }
     }
 
@@ -83,9 +87,15 @@ impl FilmcraftHost {
             log::error!("Replayo closed last time while the editor was starting on the graphics card");
         }
         self.uses_graphics = settings.editor_graphics;
+        let started = Instant::now();
+        log::info!(
+            "Opening FilmCraft {}",
+            if self.uses_graphics { "with the graphics card" } else { "without the graphics card" }
+        );
         if self.uses_graphics {
             encoder_check::start();
             let _hw_decoders = filmcraft_platform::register();
+            log::debug!("Hardware decoders registered after {} ms", started.elapsed().as_millis());
             register_gpu_frame_renderer();
             if let Some(render_state) = self.render_state.take() {
                 let mark = self.graphics_mark.hold();
@@ -93,6 +103,7 @@ impl FilmcraftHost {
             }
         }
         self.app = Some(Box::new(create(ctx, settings.theme, self.panels.take())));
+        log::info!("FilmCraft is open after {} ms", started.elapsed().as_millis());
         if failed {
             Opened::GraphicsTurnedOff
         } else {
@@ -108,6 +119,7 @@ impl FilmcraftHost {
         match (built, &mut self.app) {
             (Ok(prepared), Some(app)) => {
                 app.install_gpu(prepared);
+                log::info!("FilmCraft's preview uses what was built from now on");
                 self.graphics = None;
             }
             (Err(TryRecvError::Disconnected), _) => self.graphics = None,
@@ -122,11 +134,44 @@ impl FilmcraftHost {
         }
     }
 
+    /// Logs exports and other work in the background.
+    pub fn log_jobs(&mut self) {
+        if let Some(app) = &self.app {
+            self.jobs.follow(&app.session.jobs);
+        }
+    }
+
+    pub fn is_exporting(&mut self) -> bool {
+        self.opened().is_some_and(|app| {
+            let running = |job: &filmcraft_engine::Job| {
+                !job.progress.finished.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            app.session.export_queue.is_active() || app.session.jobs.iter().any(running)
+        })
+    }
+
+    pub fn has_unsaved_changes(&mut self) -> bool {
+        self.opened().is_some_and(|app| app.session.is_dirty())
+    }
+
     pub fn on_exit(&mut self) {
         if let Some(app) = self.opened() {
             app.embedded_on_exit();
         }
         self.graphics_mark.clear();
+    }
+}
+
+/// Exports go to `Videos/Replayo` unless the user chose another folder in FilmCraft.
+fn use_exports_folder(session: &mut Session) {
+    let dir = exports_dir();
+    let folder = &mut session.prefs.general.default_output_folder;
+    if !folder.trim().is_empty() {
+        return;
+    }
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => *folder = dir.to_string_lossy().into_owned(),
+        Err(err) => log::warn!("Exports do not go to {}: {err}", dir.display()),
     }
 }
 
@@ -140,7 +185,10 @@ fn create(
     let mut session = Session::default();
     let mut autosave_cfg = AutosaveConfig::new(app_data_dir().join("filmcraft_autosave"));
     autosave_cfg.local_offset = local_offset;
-    let _ = session.start_autosave(autosave_cfg);
+    if let Err(err) = session.start_autosave(autosave_cfg) {
+        log::warn!("FilmCraft does not save automatically: {err}");
+    }
+    use_exports_folder(&mut session);
     if session.prefs.memory.frame_cache_mb == MemoryPrefs::default().frame_cache_mb {
         session.prefs.memory.frame_cache_mb = MONITOR_CACHE_MB;
     }
@@ -149,7 +197,9 @@ fn create(
     )));
     session.memory_probe = Some(filmcraft_platform::memory::available_physical_memory);
 
+    log::debug!("Creating FilmCraft's interface");
     let mut app = FilmcraftApp::new_embedded(session, ctx);
+    log::debug!("Opening FilmCraft's sound output");
     if let Some(panels) = panels {
         app = app.with_file_panels(panels);
     }

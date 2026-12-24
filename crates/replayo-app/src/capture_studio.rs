@@ -77,7 +77,7 @@ fn show_target_and_buffer_col(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Uses pure OS display capture (DXGI), WASAPI audio, and RegisterHotKey — zero DLL injection, zero hooks, and zero OpenProcess on games (safe with BattlEye, EA Anticheat, EAC & Vanguard).")
+            RichText::new("Uses pure OS display capture (DXGI), WASAPI audio, and Windows Raw Input and RegisterHotKey for hotkeys — zero DLL injection, zero hooks, and zero OpenProcess on games (safe with BattlEye, EA Anticheat, EAC & Vanguard).")
                 .size(11.0)
                 .color(pal.text_muted),
         );
@@ -202,7 +202,7 @@ fn show_target_and_buffer_col(
                 }
             });
         });
-        ui.add(egui::ProgressBar::new(fill_frac).fill(pal.accent_violet));
+        ui.add(egui::ProgressBar::new(fill_frac).fill(pal.accent_text));
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -214,7 +214,7 @@ fn show_target_and_buffer_col(
                 .strong()
                 .color(Color32::WHITE),
             )
-            .fill(pal.accent_violet)
+            .fill(pal.accent)
             .corner_radius(CornerRadius::same(7));
             if ui.add(clip_btn).clicked() {
                 *action = Some(StudioAction::SaveClip);
@@ -298,7 +298,7 @@ fn show_audio_isolation_col(
 
         // Only list Game Audio when a game or target window is actually open.
         if let Some(game) = &status.detected_game {
-            let title = format!("A1  {} (Game)", game.name);
+            let title = format!("A1 - Game Audio ({})", game.name);
             let sub = format!("Isolated to {} (PID {})", game.exe_name, game.pid);
             changed |= draw_stem_row(
                 ui,
@@ -315,7 +315,7 @@ fn show_audio_isolation_col(
             } else {
                 ov.title.as_str()
             };
-            let title = format!("A1  {label}");
+            let title = format!("A1 - Game Audio ({label})");
             let sub = format!("Locked window audio ({} • PID {})", ov.exe_name, ov.pid);
             changed |= draw_stem_row(
                 ui,
@@ -330,9 +330,9 @@ fn show_audio_isolation_col(
 
         // Only list Discord / voice chat when a voice app is ACTUALLY OPEN on the computer.
         if let Some(voice_app) = status.open_voice_apps.first() {
-            let title = format!("A2  {} (Voice Chat)", voice_app.name);
+            let title = format!("A2 - Voice Chat ({})", voice_app.name);
             let sub = format!(
-                "Detected open ({} • PID {}) — isolated to track A2",
+                "Detected open ({} • PID {}) — kept on a track of its own",
                 voice_app.exe_name, voice_app.pid
             );
             changed |= draw_stem_row(
@@ -357,7 +357,7 @@ fn show_audio_isolation_col(
         };
         changed |= draw_stem_row(
             ui,
-            "A3  System Audio",
+            "A3 - Other Sounds",
             other_sub,
             pal.accent_amber,
             status.audio_meters[2],
@@ -367,7 +367,7 @@ fn show_audio_isolation_col(
 
         changed |= draw_stem_row(
             ui,
-            "A4  Microphone",
+            "A4 - Mic Input",
             if status.mic_muted {
                 "MUTED (hotkey active)"
             } else {

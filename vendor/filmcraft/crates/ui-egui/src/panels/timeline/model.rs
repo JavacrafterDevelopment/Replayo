@@ -163,7 +163,11 @@ impl Storage {
                 }
             })
             .collect();
-        let named = |tr: &Track, name: &str| (!tr.name.is_empty() && tr.name != name).then(|| tr.name.clone());
+        // The header shows the number itself, so "A4 - Mic Input" is "Mic Input" next to its "A4".
+        let named = |tr: &Track, name: &str| {
+            let own = tr.name.strip_prefix(name).and_then(|n| n.strip_prefix(" - ")).unwrap_or(&tr.name);
+            (!own.is_empty() && own != name).then(|| own.to_owned())
+        };
         let mut rows = Vec::new();
         for (i, tr) in seq.caption_tracks.iter().enumerate() {
             rows.push(Row {

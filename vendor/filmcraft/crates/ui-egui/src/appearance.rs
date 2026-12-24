@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use craft::theme::{AppDefaults, AppSizes, ComponentSet, ContrastChoice, Mode, ModeChoice, MotionChoice, Rgba, Size, ThemeId, ThemePair};
+use craft::theme::{AppDefaults, AppSizes, ColorToken, ComponentSet, ContrastChoice, Mode, ModeChoice, MotionChoice, Rgba, Size, ThemeDef, ThemeId, ThemePair};
 use craft::theme_store::{Accepted, SelectionChange, StoreOptions, SuiteClient, SuiteDir, SuiteWatch};
 use craft::timeline::ui::{HeaderLayout, Letterbox, MarkerNames, MarkerPlacement, SwitchFaces};
 use craft::ui::bars::BreadcrumbLook;
@@ -43,6 +43,11 @@ pub const APP_ID: &str = "filmcraft";
 const STUDIO: &str = "craft.studio";
 /// The suite theme FilmCraft's Dark (Medium) and Light looks pin.
 const PRO: &str = "craft.pro";
+
+/// The accent of dark mode, which is gray and black throughout Replayo.
+const DARK_ACCENT: Rgba = Rgba::rgb(0x6e, 0x6e, 0x73);
+/// The playhead and the focus ring in dark mode: the accent is too dim for a line one pixel wide.
+const DARK_FOCUS: Rgba = Rgba::rgb(0xe6, 0xe6, 0xea);
 
 /// The egui family the medium-weight labels draw with.
 const MEDIUM: &str = "medium";
@@ -86,7 +91,7 @@ fn defaults() -> AppDefaults {
 
 /// The root environment for the suite store's accepted selection, the system's appearance and the
 /// saved highlight colour (`appearance.highlightColor`): the chosen fields over FilmCraft's
-/// defaults, the theme of the mode shown (a `System` mode with no answer from the OS shows light,
+/// defaults, dark mode in gray ([`GRAY_THEMES`]) unless a highlight is saved, the theme of the mode shown (a `System` mode with no answer from the OS shows light,
 /// as `RootEnv::resolved_for` resolves it), the highlight as the accent ([`accent`]), the app's
 /// sizes, held shortcut keys that repeat, FilmCraft's document tabs (the Timeline's sequence
 /// tabs): labels on the panel surface, the shown one underlined, as production drew them, and
@@ -103,6 +108,12 @@ pub fn root_env(selection: &Accepted, system: &SystemState, highlight: &str) -> 
     let slot = chosen.theme.slot(mode);
     let theme = if slot.is_app_default() { defaults.theme.slot(mode).clone() } else { slot.clone() };
     let mut env = RootEnv::new().mode(chosen.mode).contrast(chosen.contrast).density(chosen.size).theme(theme).set(chosen.set).accent(accent(highlight));
+    if mode == Mode::Dark && accent(highlight).is_none() {
+        env = match GRAY_THEMES.iter().find(|def| &def.id == env.theme_id()) {
+            Some(def) => env.library_theme(Arc::clone(def)),
+            None => env.accent(Some(DARK_ACCENT)),
+        };
+    }
     env.motion = chosen.motion;
     env.text_size = chosen.text_size;
     env.sizes = Arc::clone(&SIZES);
@@ -307,14 +318,24 @@ pub fn root_env(selection: &Accepted, system: &SystemState, highlight: &str) -> 
 }
 
 /// The accent seed the saved highlight colour (`appearance.highlightColor`, `#rrggbb`) asks for:
-/// `None` for the default highlight, which keeps the theme's own accent, and for a value that is
-/// no colour.
+/// `None` for the default highlight, which keeps the default accent, and for a value that is no
+/// colour.
 pub fn accent(highlight: &str) -> Option<Rgba> {
     if highlight.eq_ignore_ascii_case(DEFAULT_HIGHLIGHT) {
         return None;
     }
     Rgba::from_hex(highlight)
 }
+
+/// The built-in themes with dark mode's gray accent and light focus lines.
+static GRAY_THEMES: LazyLock<Vec<Arc<ThemeDef>>> = LazyLock::new(|| {
+    let gray = |def: &ThemeDef| {
+        let mut def = def.with_accent(DARK_ACCENT);
+        def.pins.dark.colors.insert(ColorToken::LineFocus, DARK_FOCUS);
+        Arc::new(def)
+    };
+    craft::theme::builtins().iter().map(gray).collect()
+});
 
 /// Where the interface fonts come from: the craft-fonts faces and the system's fallback faces. The
 /// app holds one, set when it is made ([`FilmcraftApp::with_font_source`]); every language change
@@ -595,11 +616,11 @@ mod tests {
         Accepted { suite, ..Accepted::default() }
     }
 
-    /// Only a highlight of one's own replaces the theme's accent: the saved default, in any case, and
+    /// Only a highlight of one's own replaces the default accent: the saved default, in any case, and
     /// a value that is no colour keep it.
     #[test]
-    fn the_default_highlight_keeps_the_theme_accent() {
-        assert_eq!(accent(DEFAULT_HIGHLIGHT), None, "the default highlight keeps the theme's own accent");
+    fn the_default_highlight_keeps_the_default_accent() {
+        assert_eq!(accent(DEFAULT_HIGHLIGHT), None, "the default highlight keeps the default accent");
         assert_eq!(accent(&DEFAULT_HIGHLIGHT.to_uppercase()), None, "in any case");
         assert_eq!(accent("not a colour"), None);
         assert!(accent("#e0457b").is_some(), "a colour of one's own is an accent");
@@ -853,12 +874,26 @@ mod tests {
     fn tokens(theme: &str, mode: Mode) -> craft::theme::Tokens {
         use craft::theme::{AppId, Appearance, Contrast, TextSize, builtins, resolve};
         let app = AppId::parse(APP_ID).expect("FilmCraft's app id has the id form");
-        let themes = builtins();
+        let gray: Vec<ThemeDef> = GRAY_THEMES.iter().map(|def| (**def).clone()).collect();
+        let themes = if mode == Mode::Dark { gray.as_slice() } else { builtins() };
         let system = craft::ui::runtime::env::system_appearance(&egui::Context::default());
         let env = root_env(&chosen(theme, mode), &system, DEFAULT_HIGHLIGHT);
         let def = themes.iter().find(|def| &def.id == env.theme_id()).unwrap_or_else(|| panic!("{theme} is a built-in theme"));
         let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::default(), reduced_motion: false };
         resolve(def, appearance, Some(&app)).tokens
+    }
+
+    /// Dark mode's accents have no hue, and the playhead stands out from the panels.
+    #[test]
+    fn dark_mode_is_gray_and_black() {
+        for theme in [STUDIO, PRO] {
+            let color = tokens(theme, Mode::Dark).color;
+            for c in [color.accent.solid, color.accent.soft, color.accent.text, color.line.focus, color.surface.panel, color.surface.background] {
+                let [r, g, b, _] = c.0;
+                assert!(r.max(g).max(b) - r.min(g).min(b) <= 8, "{theme}: {c:?} has a tint");
+            }
+            assert_eq!(color.line.focus, DARK_FOCUS, "{theme}");
+        }
     }
 
     /// Production drew a guide being dragged out of a ruler or moved in the guides' own colour, in every

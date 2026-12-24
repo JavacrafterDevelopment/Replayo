@@ -53,9 +53,10 @@ fn load() -> Result<Api, String> {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows::core::{PCSTR, w};
+    log::debug!("NVENC: loading nvEncodeAPI64.dll");
     // SAFETY: loads the driver's library from the system directory only.
     let module: HMODULE =
-        unsafe { LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(|_| "no NVIDIA encoder driver".to_string())?;
+        unsafe { LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(|e| format!("no NVIDIA encoder driver ({e})"))?;
     // SAFETY: both symbols are looked up with the signatures of nvEncodeAPI.h; the table is
     // zero-initialised (all-zero is valid: null pointers) with its version set, as the API asks.
     unsafe {
@@ -69,6 +70,7 @@ fn load() -> Result<Api, String> {
             return Err("cannot query the NVENC version".into());
         }
         let ours = (NVENCAPI_VERSION & 0xf) << 4 | ((NVENCAPI_VERSION >> 24) & 0xf);
+        log::info!("NVENC: the driver supports version {}.{}, this program uses {}.{}", v >> 4, v & 0xf, ours >> 4, ours & 0xf);
         if v < ours {
             return Err(format!("the NVIDIA driver's NVENC ({}.{}) is older than {}.{}", v >> 4, v & 0xf, ours >> 4, ours & 0xf));
         }
@@ -96,6 +98,7 @@ fn load() -> Result<Api, String> {
             return Err("cannot query the NVENC version".into());
         }
         let ours = (NVENCAPI_VERSION & 0xf) << 4 | ((NVENCAPI_VERSION >> 24) & 0xf);
+        log::info!("NVENC: the driver supports version {}.{}, this program uses {}.{}", v >> 4, v & 0xf, ours >> 4, ours & 0xf);
         if v < ours {
             return Err(format!("the NVIDIA driver's NVENC ({}.{}) is older than {}.{}", v >> 4, v & 0xf, ours >> 4, ours & 0xf));
         }
@@ -279,7 +282,9 @@ impl Session {
     /// Open a session on the system's NVIDIA GPU, or say why not.
     pub fn open() -> Result<Session, String> {
         let api = api()?;
+        log::debug!("NVENC: opening a device on the graphics card");
         let device = Device::new()?;
+        log::debug!("NVENC: opening an encoder session");
         // SAFETY: a zeroed parameter block with its version and the matching device pointer; the
         // device is kept in the session for as long as the encoder lives. On failure a non-null
         // handle is the driver's and is destroyed exactly once, here, before returning.
@@ -305,6 +310,7 @@ impl Session {
             }
             enc
         };
+        log::debug!("NVENC: the session is open");
         Ok(Session {
             api,
             enc,
@@ -389,6 +395,7 @@ impl Session {
             if s != NV_ENC_SUCCESS {
                 return Err(status("reading the encoder preset", s, self.enc, self.api));
             }
+            log::debug!("NVENC: the preset was read");
             let mut cfg: Box<NV_ENC_CONFIG> = Box::new(preset.presetCfg);
             cfg.version = NV_ENC_CONFIG_VER;
             cfg.profileGUID = match (p.codec, p.profile) {
@@ -519,6 +526,7 @@ impl Session {
                 return Err(status("initialising the encoder", s, self.enc, self.api));
             }
         }
+        log::debug!("NVENC: the encoder accepted its settings; making buffers");
         self.size = (p.width, p.height);
         self.out_size = (p.width.saturating_mul(p.height).saturating_mul(2)).max(1 << 20);
         for _ in 0..ring.max(1) {
@@ -717,6 +725,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        log::debug!("NVENC: closing the session after {} pictures", self.submitted);
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         let allocations = self.unregister_gpu_inputs();
         // SAFETY: every handle was created by this session and is destroyed once, buffers first.
@@ -737,7 +746,6 @@ impl Drop for Session {
             // and NVENC no longer owns it.
             unsafe { self._device.free(address) };
         });
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        let _ = destroyed;
+        log::debug!("NVENC: the session is {}", if destroyed { "closed" } else { "not closed: the driver refused" });
     }
 }

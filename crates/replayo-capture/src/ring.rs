@@ -3,23 +3,26 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
 use replayo_core::filmstrip::{DEFAULT_FRAME_COUNT, write_filmstrip_from_rgba_samples};
 use replayo_core::library::{
     AudioStemInfo, AudioStemKind, ClipEntry, ClipKind, file_size, new_bundle_dir,
 };
-use replayo_core::mp4_mux::{CAPTURE_TIMESCALE, ClipMuxer, EncodedVideoPacket, write_clip_mp4};
+use replayo_core::mp4_mux::{CAPTURE_TIMESCALE, ClipMuxer, EncodedVideoPacket};
 use replayo_core::wav::{
     SAMPLE_RATE, StreamingWavWriter, f32_to_i16, has_audible_signal, mix_stems_stereo, write_stereo_f32_as_i16_wav,
 };
 use replayo_core::AudioTrackSettings;
 
+use crate::audio_timeline::{AudioChunk, ms_to_frames};
+
 /// Timestamped encoded video packet stored in the rolling replay buffer.
 #[derive(Clone)]
 pub struct BufferedVideoPacket {
     pub timestamp_ms: u64,
-    pub packet: EncodedVideoPacket,
+    pub packet: Arc<EncodedVideoPacket>,
 }
 
 /// Low-resolution RGBA sample retained alongside video packets so hover-scrub filmstrips
@@ -69,6 +72,8 @@ pub struct ReplayRingBuffer {
     /// Interleaved 48kHz stereo samples per stem: [Game, Discord, Other, Mic]. Held at the 16-bit
     /// precision the WAV stems are written with, which halves the audio share of the buffer.
     audio: [VecDeque<i16>; 4],
+    /// Capture clock position just after the newest frame of each stem.
+    audio_end: [i64; 4],
 }
 
 impl ReplayRingBuffer {
@@ -84,6 +89,7 @@ impl ReplayRingBuffer {
             video: VecDeque::new(),
             thumbs: VecDeque::new(),
             audio: Default::default(),
+            audio_end: [0; 4],
         }
     }
 
@@ -105,8 +111,8 @@ impl ReplayRingBuffer {
     }
 
     /// Bytes of encoded video, thumbnails and audio currently held.
-    #[cfg(test)]
-    fn buffered_bytes(&self) -> usize {
+    /// Memory the buffer uses.
+    pub fn buffered_bytes(&self) -> usize {
         let video: usize = self.video.iter().map(|v| v.packet.avcc_data.len()).sum();
         let thumbs: usize = self.thumbs.iter().map(|t| t.rgba.len()).sum();
         let audio: usize = self.audio.iter().map(|a| a.capacity() * size_of::<i16>()).sum();
@@ -118,11 +124,16 @@ impl ReplayRingBuffer {
             self.width = width;
             self.height = height;
             self.fps = fps.max(1);
-            self.sps.clear();
-            self.pps.clear();
-            self.video.clear();
-            self.thumbs.clear();
+            self.clear_video();
         }
+    }
+
+    /// Forgets the video. Pictures of one encoder cannot be decoded with the headers of another.
+    pub fn clear_video(&mut self) {
+        self.sps.clear();
+        self.pps.clear();
+        self.video.clear();
+        self.thumbs.clear();
     }
 
     pub fn set_sps_pps(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
@@ -135,7 +146,7 @@ impl ReplayRingBuffer {
     }
 
     pub fn push_video(&mut self, timestamp_ms: u64, packet: EncodedVideoPacket) {
-        self.video.push_back(BufferedVideoPacket { timestamp_ms, packet });
+        self.video.push_back(BufferedVideoPacket { timestamp_ms, packet: Arc::new(packet) });
         self.trim_old();
     }
 
@@ -160,22 +171,47 @@ impl ReplayRingBuffer {
         }
     }
 
-    pub fn push_audio(&mut self, stem_idx: usize, interleaved_lr_48k: &[f32]) {
-        if stem_idx >= 4 || interleaved_lr_48k.is_empty() {
+    /// Adds captured sound at its place on the capture clock. Time in which nothing was captured
+    /// becomes silence, so everything after it stays in step with the video.
+    pub fn push_audio(&mut self, chunk: &AudioChunk) {
+        if chunk.stem_idx >= 4 || chunk.samples.len() < 2 {
             return;
         }
         let cap = Self::max_audio_samples(self.window_ms);
+        let ring = &mut self.audio[chunk.stem_idx];
+        let end = &mut self.audio_end[chunk.stem_idx];
+        if ring.is_empty() {
+            *end = chunk.start;
+        }
         // Whole L/R pairs only, so stereo alignment is never inverted.
-        let whole = &interleaved_lr_48k[..interleaved_lr_48k.len() & !1];
+        let whole = &chunk.samples[..chunk.samples.len() & !1];
+        let known = usize::try_from(*end - chunk.start).unwrap_or(0) * 2;
+        let whole = &whole[known.min(whole.len())..];
+        let gap = usize::try_from(chunk.start - *end).unwrap_or(0).saturating_mul(2).min(cap);
         let incoming = &whole[whole.len().saturating_sub(cap)..];
-        let ring = &mut self.audio[stem_idx];
+        *end = chunk.end().max(*end);
+        let gap = gap.min(cap - incoming.len());
         // Make room first: growing past `cap` would double the allocation.
-        let excess = (ring.len() + incoming.len()).saturating_sub(cap);
-        ring.drain(..excess);
+        let excess = (ring.len() + gap + incoming.len()).saturating_sub(cap);
+        ring.drain(..excess.min(ring.len()));
         if ring.capacity() < cap {
             ring.reserve_exact(cap - ring.len());
         }
+        ring.extend(std::iter::repeat_n(0, gap));
         ring.extend(incoming.iter().map(|&s| f32_to_i16(s)));
+    }
+
+    /// Sound of a stem from capture clock position `start`, silent where nothing was captured.
+    fn audio_from(&self, stem_idx: usize, start: i64, frames: usize) -> Vec<i16> {
+        let ring = &self.audio[stem_idx];
+        let ring_start = self.audio_end[stem_idx] - (ring.len() / 2) as i64;
+        let pad = (usize::try_from(ring_start - start).unwrap_or(0)).min(frames);
+        let skip = usize::try_from(start - ring_start).unwrap_or(0);
+        let mut out = vec![0; pad * 2];
+        out.reserve_exact((frames - pad) * 2);
+        out.extend(ring.iter().skip(skip * 2).take((frames - pad) * 2));
+        out.resize(frames * 2, 0);
+        out
     }
 
     fn trim_old(&mut self) {
@@ -203,13 +239,19 @@ impl ReplayRingBuffer {
         }
     }
 
-    /// Snapshots the rolling replay window (default 30s) starting on the earliest keyframe inside
-    /// or immediately preceding the window, plus matching aligned segments of all 4 audio stems.
-    pub fn snapshot(&self) -> Result<ReplaySnapshot, String> {
-        if self.video.is_empty() || self.sps.is_empty() || self.pps.is_empty() {
+    /// Snapshots the rolling replay window (default 30s) that ends at `end_ms`, starting on the
+    /// keyframe at or just before its beginning, plus the same stretch of all 4 audio stems.
+    /// Shares the encoded pictures instead of copying them: capture waits while this runs.
+    pub fn snapshot(&self, end_ms: u64) -> Result<ReplaySnapshot, String> {
+        if self.sps.is_empty() || self.pps.is_empty() {
             return Err("Replay buffer has no video frames yet.".into());
         }
-        let end_ts = self.video.back().map_or(0, |v| v.timestamp_ms);
+        let end_idx = self
+            .video
+            .iter()
+            .rposition(|v| v.timestamp_ms <= end_ms)
+            .ok_or_else(|| "Replay buffer has no video frames yet.".to_string())?;
+        let end_ts = self.video[end_idx].timestamp_ms;
         let desired_start = end_ts.saturating_sub(self.window_ms);
 
         // Pick the last keyframe <= desired_start, or the first keyframe in the ring.
@@ -218,33 +260,26 @@ impl ReplayRingBuffer {
             .iter()
             .rposition(|v| v.packet.keyframe && v.timestamp_ms <= desired_start)
             .or_else(|| self.video.iter().position(|v| v.packet.keyframe))
+            .filter(|&start| start <= end_idx)
             .ok_or_else(|| "Replay buffer is waiting for a keyframe.".to_string())?;
 
         let start_ts = self.video[start_idx].timestamp_ms;
         let mut grid = FrameGrid::default();
-        let mut packets: Vec<EncodedVideoPacket> = Vec::with_capacity(self.video.len() - start_idx);
-        for v in self.video.iter().skip(start_idx) {
+        let mut packets: Vec<TimedPacket> = Vec::with_capacity(end_idx + 1 - start_idx);
+        for v in self.video.range(start_idx..=end_idx) {
             let step = grid.advance(v.timestamp_ms, self.fps);
             if let Some(previous) = packets.last_mut() {
                 previous.duration_ticks = previous.duration_ticks.saturating_mul(step);
             }
-            packets.push(v.packet.clone());
+            packets.push(TimedPacket {
+                duration_ticks: v.packet.duration_ticks,
+                packet: Arc::clone(&v.packet),
+            });
         }
-        let duration_ms = end_ts.saturating_sub(start_ts).max(1000 / u64::from(self.fps.max(1)));
-
-        let target_audio_frames = ((duration_ms as f64 / 1000.0) * f64::from(SAMPLE_RATE)).round() as usize;
-        let target_floats = target_audio_frames * 2;
-        let mut stems = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for (i, ring) in self.audio.iter().enumerate() {
-            let take = ring.len().min(target_floats);
-            let skip = ring.len() - take;
-            let mut out = vec![0.0f32; target_floats];
-            let pad = target_floats - take;
-            for (dst_idx, &sample) in ring.iter().skip(skip).enumerate() {
-                out[pad + dst_idx] = f32::from(sample) / 32767.0;
-            }
-            stems[i] = out;
-        }
+        // The last picture is shown for one frame.
+        let duration_ms = end_ts - start_ts + 1000 / u64::from(self.fps);
+        let frames = ms_to_frames(duration_ms) as usize;
+        let stems = std::array::from_fn(|i| self.audio_from(i, ms_to_frames(start_ts), frames));
 
         let thumbs = sample_thumbs(&self.thumbs, start_ts, end_ts, DEFAULT_FRAME_COUNT);
 
@@ -262,6 +297,12 @@ impl ReplayRingBuffer {
     }
 }
 
+/// An encoded picture and how long the clip shows it.
+pub struct TimedPacket {
+    pub packet: Arc<EncodedVideoPacket>,
+    pub duration_ticks: u32,
+}
+
 pub struct ReplaySnapshot {
     pub width: u32,
     pub height: u32,
@@ -269,12 +310,28 @@ pub struct ReplaySnapshot {
     pub duration_ms: u64,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
-    pub video_packets: Vec<EncodedVideoPacket>,
-    pub stems: [Vec<f32>; 4],
+    pub video_packets: Vec<TimedPacket>,
+    /// Interleaved 48 kHz stereo sound of each stem, as long as the video.
+    pub stems: [Vec<i16>; 4],
     pub thumbs: Vec<(u32, u32, Arc<[u8]>)>,
 }
 
+/// A clip without a filmstrip only lacks its preview.
+fn write_filmstrip(path: &Path, thumbs: &[(u32, u32, Arc<[u8]>)]) {
+    if thumbs.is_empty() {
+        log::warn!("No pictures for the preview of {}", path.display());
+    } else if let Err(err) = write_filmstrip_from_rgba_samples(path, thumbs) {
+        log::warn!("The preview was not written to {}: {err}", path.display());
+    }
+}
+
 impl ReplaySnapshot {
+    /// The most frames that one picture stands for, because those after it are missing.
+    fn longest_shown(&self) -> u32 {
+        let frame = (CAPTURE_TIMESCALE / self.fps.max(1)).max(1);
+        self.video_packets.iter().map(|p| p.duration_ticks / frame).max().unwrap_or(0)
+    }
+
     /// Persists this snapshot as a complete Replayo clip bundle (`clip.mp4`, 4 separate WAV stems,
     /// `filmstrip.bin`, and `clip.json`) ready for Dashboard hover-scrubbing and FilmCraft editing.
     pub fn write_bundle(
@@ -287,6 +344,15 @@ impl ReplaySnapshot {
         let folder = new_bundle_dir(clips_root, game_name, ClipKind::Clip);
         std::fs::create_dir_all(&folder).map_err(|e| format!("failed to create {}: {e}", folder.display()))?;
 
+        let started = Instant::now();
+        let given = self.video_packets.len();
+        let wanted = self.duration_ms * u64::from(self.fps) / 1_000;
+        log::info!(
+            "Writing a clip of {:.1} s to {}: {given} pictures for {wanted} frames, the longest shown for {}",
+            self.duration_ms as f64 / 1_000.0,
+            folder.display(),
+            self.longest_shown()
+        );
         let clip_mp4 = folder.join("clip.mp4");
         let filmstrip_path = folder.join("filmstrip.bin");
         let fcproj_path = folder.join("project.fcproj");
@@ -301,19 +367,24 @@ impl ReplaySnapshot {
         let mut stem_infos = Vec::new();
         let mut mix_inputs: Vec<(&[f32], f32)> = Vec::new();
         let audio_frames = self.stems[0].len() / 2;
+        let stems = self
+            .stems
+            .each_ref()
+            .map(|s| s.iter().map(|&x| f32::from(x) / 32_767.0).collect::<Vec<f32>>());
 
         for (idx, (kind, enabled, gain_db)) in stem_kinds.into_iter().enumerate() {
             if !enabled {
                 continue;
             }
-            let active = has_audible_signal(&self.stems[idx]);
+            let active = has_audible_signal(&stems[idx]);
             // Never attach an empty Discord stem when Discord was not open / had no audio.
             if kind == AudioStemKind::Discord && !active {
+                log::info!("The clip gets no voice chat track, as nobody spoke");
                 continue;
             }
             let wav_path = folder.join(kind.file_name());
-            write_stereo_f32_as_i16_wav(&wav_path, SAMPLE_RATE, &self.stems[idx])?;
-            mix_inputs.push((&self.stems[idx], gain_db));
+            write_stereo_f32_as_i16_wav(&wav_path, SAMPLE_RATE, &stems[idx])?;
+            mix_inputs.push((&stems[idx], gain_db));
             stem_infos.push(AudioStemInfo {
                 kind,
                 track_name: kind.display_name().into(),
@@ -322,21 +393,24 @@ impl ReplaySnapshot {
             });
         }
 
+        log::debug!("The sound tracks of the clip took {} ms", started.elapsed().as_millis());
         let mixed = (!mix_inputs.is_empty()).then(|| mix_stems_stereo(&mix_inputs, audio_frames));
-        write_clip_mp4(
+        let mut mux = ClipMuxer::create(
             &clip_mp4,
             self.width as u16,
             self.height as u16,
             CAPTURE_TIMESCALE,
             self.sps.clone(),
             self.pps.clone(),
-            &self.video_packets,
-            mixed.as_deref(),
         )?;
-
-        if !self.thumbs.is_empty() {
-            let _ = write_filmstrip_from_rgba_samples(&filmstrip_path, &self.thumbs);
+        for p in &self.video_packets {
+            mux.write_video_lasting(&p.packet, p.duration_ticks)?;
         }
+        let mut blocks = mixed.as_deref().unwrap_or_default().chunks(SAMPLE_RATE as usize * 2);
+        mux.finish(|| Ok(blocks.next().map(<[f32]>::to_vec).unwrap_or_default()))?;
+
+        log::debug!("The video of the clip was finished after {} ms", started.elapsed().as_millis());
+        write_filmstrip(&filmstrip_path, &self.thumbs);
 
         let now = Utc::now();
         let size_bytes = file_size(&clip_mp4);
@@ -384,9 +458,18 @@ pub struct PlainRecordingSession {
     pending: Option<EncodedVideoPacket>,
     grid: FrameGrid,
     write_error: Option<String>,
+    /// Sound could not be written, which was logged.
+    sound_failed: bool,
     wav_writers: [Option<StreamingWavWriter>; 4],
     stem_audible: [bool; 4],
-    audio_frames_written: usize,
+    /// Capture clock position of the first picture, where every stem starts.
+    audio_start: Option<i64>,
+    /// Frames written to each stem.
+    audio_written: [i64; 4],
+    /// Sound captured before the first picture was known.
+    early_audio: Vec<AudioChunk>,
+    /// Nothing captured after this belongs to the recording.
+    stop_ms: Option<u64>,
     audio_settings: AudioTrackSettings,
 }
 
@@ -435,24 +518,54 @@ impl PlainRecordingSession {
             pending: None,
             grid: FrameGrid::default(),
             write_error: None,
+            sound_failed: false,
             wav_writers: writers,
             stem_audible: [false; 4],
-            audio_frames_written: 0,
+            audio_start: None,
+            audio_written: [0; 4],
+            early_audio: Vec::new(),
+            stop_ms: None,
             audio_settings,
         })
     }
 
+    /// Ends the recording at `ms`. Pictures and sound from before that may still be on their way.
+    pub fn stop_at(&mut self, ms: u64) {
+        self.stop_ms.get_or_insert(ms);
+    }
+
     pub fn push_video(&mut self, ts_ms: u64, sps: &[u8], pps: &[u8], packet: EncodedVideoPacket) {
+        if self.stop_ms.is_some_and(|stop| ts_ms > stop) {
+            return;
+        }
+        // A video can only begin with a keyframe: anything before one shows as garbage.
+        if self.audio_start.is_none() && (!packet.keyframe || ts_ms < self.start_ms) {
+            return;
+        }
         if self.sps.is_empty() && !sps.is_empty() {
             self.sps = sps.to_vec();
         }
         if self.pps.is_empty() && !pps.is_empty() {
             self.pps = pps.to_vec();
         }
-        self.last_ms = ts_ms.max(self.last_ms);
         if self.sps.is_empty() || self.pps.is_empty() {
             return;
         }
+        if !sps.is_empty() && self.sps != sps && self.write_error.is_none() {
+            log::error!("The recording ends here, as the video encoder had to be restarted");
+            self.write_error = Some("the video encoder had to be restarted".to_owned());
+        }
+        if self.write_error.is_some() {
+            return;
+        }
+        if self.audio_start.is_none() {
+            self.start_ms = ts_ms;
+            self.audio_start = Some(ms_to_frames(ts_ms));
+            for chunk in std::mem::take(&mut self.early_audio) {
+                self.push_audio(&chunk);
+            }
+        }
+        self.last_ms = ts_ms.max(self.last_ms);
         let step = self.grid.advance(ts_ms, self.fps);
         if let Some(mut previous) = self.pending.replace(packet) {
             previous.duration_ticks = previous.duration_ticks.saturating_mul(step);
@@ -498,18 +611,42 @@ impl PlainRecordingSession {
         }
     }
 
-    pub fn push_audio(&mut self, stem_idx: usize, interleaved_lr_48k: &[f32]) {
-        if stem_idx >= 4 || interleaved_lr_48k.is_empty() {
+    pub fn push_audio(&mut self, chunk: &AudioChunk) {
+        let stem = chunk.stem_idx;
+        if stem >= 4 || self.stop_ms.is_some_and(|stop| chunk.start > ms_to_frames(stop)) {
             return;
         }
-        if !self.stem_audible[stem_idx] && has_audible_signal(interleaved_lr_48k) {
-            self.stem_audible[stem_idx] = true;
+        let Some(origin) = self.audio_start else {
+            self.early_audio.push(chunk.clone());
+            return;
+        };
+        let ahead = chunk.start - origin - self.audio_written[stem];
+        self.write_silence(stem, ahead);
+        let known = usize::try_from(-ahead).unwrap_or(0) * 2;
+        let samples = &chunk.samples[known.min(chunk.samples.len())..];
+        if !self.stem_audible[stem] && has_audible_signal(samples) {
+            self.stem_audible[stem] = true;
         }
-        if let Some(w) = self.wav_writers[stem_idx].as_mut() {
-            let _ = w.write_stereo_f32(interleaved_lr_48k);
+        self.write_sound(stem, samples);
+        self.audio_written[stem] += (samples.len() / 2) as i64;
+    }
+
+    fn write_silence(&mut self, stem: usize, frames: i64) {
+        const BLOCK: i64 = 4_800;
+        let mut left = frames.max(0);
+        self.audio_written[stem] += left;
+        while self.wav_writers[stem].is_some() && left > 0 {
+            self.write_sound(stem, &vec![0.0; left.min(BLOCK) as usize * 2]);
+            left -= BLOCK;
         }
-        if stem_idx == 0 {
-            self.audio_frames_written += interleaved_lr_48k.len() / 2;
+    }
+
+    fn write_sound(&mut self, stem: usize, samples: &[f32]) {
+        if let Some(w) = self.wav_writers[stem].as_mut()
+            && let Err(err) = w.write_stereo_f32(samples)
+            && !std::mem::replace(&mut self.sound_failed, true)
+        {
+            log::error!("Recording sound could not be written: {err}");
         }
     }
 
@@ -518,6 +655,11 @@ impl PlainRecordingSession {
     }
 
     pub fn finish(mut self) -> Result<ClipEntry, String> {
+        // Every stem as long as the video, also those that fell silent before its end.
+        let frames = ms_to_frames(self.elapsed_ms() + 1000 / u64::from(self.fps));
+        for stem in 0..4 {
+            self.write_silence(stem, frames - self.audio_written[stem]);
+        }
         let mut stem_infos = Vec::new();
         let kinds = [
             (AudioStemKind::Game, self.audio_settings.separate_game_audio),
@@ -573,7 +715,7 @@ impl PlainRecordingSession {
                     })
                     .collect()
             };
-            let _ = write_filmstrip_from_rgba_samples(&filmstrip_path, &sampled);
+            write_filmstrip(&filmstrip_path, &sampled);
         }
 
         let now = Utc::now();
@@ -690,6 +832,10 @@ mod tests {
     use super::*;
     use crate::video_capture::{CraftH264Encoder, VideoEncoder, blank_yuv};
 
+    fn sound(stem_idx: usize, start_ms: u64, samples: Vec<f32>) -> AudioChunk {
+        AudioChunk { stem_idx, start: ms_to_frames(start_ms), samples }
+    }
+
     fn packet(frame: u64, fps: u64, bytes: usize) -> EncodedVideoPacket {
         EncodedVideoPacket {
             avcc_data: vec![0; bytes],
@@ -703,12 +849,13 @@ mod tests {
     fn replay_buffer_memory_stays_bounded() {
         let (fps, packet_bytes) = (60u64, 1_000usize);
         let mut ring = ReplayRingBuffer::new(30, 1920, 1080, fps as u32);
-        let audio = vec![0.1f32; SAMPLE_RATE as usize * 2 / fps as usize];
+        let audio = SAMPLE_RATE as usize / fps as usize;
         let mut bytes_after = Vec::new();
         for frame in 0..fps * 600 {
             ring.push_video(frame * 1000 / fps, packet(frame, fps, packet_bytes));
             for stem in 0..4 {
-                ring.push_audio(stem, &audio);
+                let start = (frame as usize * audio) as i64;
+                ring.push_audio(&AudioChunk { stem_idx: stem, start, samples: vec![0.1; audio * 2] });
             }
             if frame == fps * 60 || frame == fps * 600 - 1 {
                 bytes_after.push(ring.buffered_bytes());
@@ -726,7 +873,7 @@ mod tests {
     #[test]
     fn shortening_the_window_releases_audio() {
         let mut ring = ReplayRingBuffer::new(60, 1280, 720, 60);
-        ring.push_audio(0, &vec![0.5f32; SAMPLE_RATE as usize * 2 * 62]);
+        ring.push_audio(&sound(0, 0, vec![0.5; SAMPLE_RATE as usize * 2 * 62]));
         ring.set_window_secs(15);
         assert!(ring.audio[0].capacity() < SAMPLE_RATE as usize * 2 * 20);
     }
@@ -752,7 +899,7 @@ mod tests {
             for p in packets {
                 rec.push_video(u64::from(i) * 1000 / u64::from(fps), &sps, &pps, p);
             }
-            rec.push_audio(0, &audio);
+            rec.push_audio(&sound(0, u64::from(i) * 1000 / u64::from(fps), audio.clone()));
         }
         let entry = rec.finish().unwrap();
         let movie = std::fs::read(&entry.video_path).unwrap();
@@ -782,7 +929,7 @@ mod tests {
             }
         }
         let entry = ring
-            .snapshot()
+            .snapshot(u64::MAX)
             .unwrap()
             .write_bundle(&root, "Test Game", "test.exe", &AudioTrackSettings::default())
             .unwrap();
@@ -801,7 +948,7 @@ mod tests {
         for (i, ts) in times.enumerate() {
             ring.push_video(ts, packet(i as u64, 60, 10));
         }
-        let packets = ring.snapshot().unwrap().video_packets;
+        let packets = ring.snapshot(u64::MAX).unwrap().video_packets;
         let nominal = CAPTURE_TIMESCALE / 60;
         assert!(packets[..590].iter().all(|p| p.duration_ticks == nominal));
         assert!(packets[610..899].iter().all(|p| p.duration_ticks == nominal * 2));
@@ -837,16 +984,69 @@ mod tests {
                     },
                 );
             }
-            ring.push_audio(0, &vec![0.1f32; SAMPLE_RATE as usize * 2]);
-            ring.push_audio(1, &vec![0.2f32; SAMPLE_RATE as usize * 2]);
-            ring.push_audio(2, &vec![0.05f32; SAMPLE_RATE as usize * 2]);
-            ring.push_audio(3, &vec![0.3f32; SAMPLE_RATE as usize * 2]);
+            ring.push_audio(&sound(0, sec * 1000, vec![0.1; SAMPLE_RATE as usize * 2]));
+            ring.push_audio(&sound(1, sec * 1000, vec![0.2; SAMPLE_RATE as usize * 2]));
+            ring.push_audio(&sound(2, sec * 1000, vec![0.05; SAMPLE_RATE as usize * 2]));
+            ring.push_audio(&sound(3, sec * 1000, vec![0.3; SAMPLE_RATE as usize * 2]));
         }
 
-        let snap = ring.snapshot().unwrap();
-        assert!(snap.video_packets[0].keyframe);
+        let snap = ring.snapshot(u64::MAX).unwrap();
+        assert!(snap.video_packets[0].packet.keyframe);
         assert!(snap.duration_ms >= 29_000 && snap.duration_ms <= 32_500);
         assert_eq!(snap.stems[0].len(), snap.stems[1].len());
         assert_eq!(snap.stems[1].len(), snap.stems[3].len());
+    }
+
+    #[test]
+    fn sound_stays_in_step_with_the_video_after_a_pause() {
+        let mut ring = ReplayRingBuffer::new(10, 64, 64, 60);
+        ring.set_sps_pps(vec![1], vec![1]);
+        for frame in 0..60 * 20u64 {
+            ring.push_video(frame * 1000 / 60, packet(frame, 60, 10));
+        }
+        // Music until 14 s, nothing at all until 16 s, then a tone; the device has delivered nothing
+        // for the last second either.
+        ring.push_audio(&sound(2, 0, vec![0.25; SAMPLE_RATE as usize * 2 * 14]));
+        ring.push_audio(&sound(2, 16_000, vec![0.5; SAMPLE_RATE as usize * 2 * 3]));
+        let snap = ring.snapshot(18_000).unwrap();
+        assert_eq!((snap.video_packets.len(), snap.duration_ms), (601, 10_016));
+        let at = |ms: u64| snap.stems[2][ms_to_frames(ms) as usize * 2];
+        assert_eq!(at(5_990), f32_to_i16(0.25));
+        assert_eq!((at(6_010), at(7_990)), (0, 0));
+        assert_eq!(at(8_010), f32_to_i16(0.5));
+        assert_eq!(snap.stems[0], vec![0; ms_to_frames(10_016) as usize * 2]);
+
+        let late = ring.snapshot(u64::MAX).unwrap();
+        assert_eq!(late.stems[2].len(), ms_to_frames(late.duration_ms) as usize * 2);
+        assert_eq!(late.stems[2].last(), Some(&0));
+    }
+
+    #[test]
+    fn a_recording_starts_with_a_keyframe_and_its_sound() {
+        let root = std::env::temp_dir().join(format!("replayo_rec_start_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut rec = PlainRecordingSession::start(
+            &root, "Test Game", "test.exe", 64, 64, 10, 1_000, AudioTrackSettings::default(),
+        )
+        .unwrap();
+        // Keyframes at 0 s, 2 s and 4 s; the recording starts at 1 s and stops at 5 s.
+        for frame in 0..60u64 {
+            let ms = frame * 100;
+            rec.push_audio(&sound(0, ms, vec![ms as f32 / 10_000.0; ms_to_frames(100) as usize * 2]));
+            if frame == 50 {
+                rec.stop_at(5_000);
+            }
+            rec.push_video(ms, &[1], &[1], packet(frame, 20, 10));
+        }
+        let entry = rec.finish().unwrap();
+        assert_eq!(entry.duration_ms, 3_000);
+        let wav = std::fs::read(entry.folder.join("game.wav")).unwrap();
+        let first = i16::from_le_bytes([wav[44], wav[45]]);
+        assert_eq!(first, f32_to_i16(0.2));
+        let frames = (wav.len() - 44) / 4;
+        assert_eq!(frames, ms_to_frames(3_100) as usize);
+        let silent = std::fs::read(entry.folder.join("mic.wav")).unwrap();
+        assert_eq!(silent.len(), wav.len());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

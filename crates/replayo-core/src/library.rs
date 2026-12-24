@@ -2,6 +2,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +12,9 @@ pub enum ClipKind {
     /// Full manual session recording ("plain recording").
     Recording,
 }
+
+/// Name of the editor track with the picture.
+pub const VIDEO_TRACK_NAME: &str = "V1 - Game Video";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,18 +29,24 @@ impl AudioStemKind {
     pub fn display_name(self) -> &'static str {
         match self {
             AudioStemKind::Game => "Game Audio",
-            AudioStemKind::Discord => "Discord",
-            AudioStemKind::Other => "Other Audio",
-            AudioStemKind::Microphone => "Microphone",
+            AudioStemKind::Discord => "Voice Chat",
+            AudioStemKind::Other => "Other Sounds",
+            AudioStemKind::Microphone => "Mic Input",
         }
     }
 
-    pub fn short_badge(self) -> &'static str {
+    /// Name of the editor track this stem is on, counted from 0: "A4 - Mic Input".
+    pub fn track_name(self, index: usize) -> String {
+        format!("A{} - {}", index + 1, self.display_name())
+    }
+
+    /// What versions up to 0.3.2 named this stem's track.
+    pub fn old_track_name(self) -> &'static str {
         match self {
-            AudioStemKind::Game => "GAME",
-            AudioStemKind::Discord => "DISCORD",
-            AudioStemKind::Other => "SYSTEM",
-            AudioStemKind::Microphone => "MIC",
+            AudioStemKind::Game => "Game Audio",
+            AudioStemKind::Discord => "Discord",
+            AudioStemKind::Other => "Other Audio",
+            AudioStemKind::Microphone => "Microphone",
         }
     }
 
@@ -177,13 +187,17 @@ pub struct ClipLibrary {
 
 impl ClipLibrary {
     pub fn scan(root: PathBuf) -> Self {
+        let started = Instant::now();
         let mut clips = Vec::new();
-        if let Ok(entries) = fs::read_dir(&root) {
+        let entries = fs::read_dir(&root)
+            .map_err(|err| log::warn!("The clips folder {} is not readable: {err}", root.display()));
+        if let Ok(entries) = entries {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    if let Some(clip) = load_bundle_dir(&path) {
-                        clips.push(clip);
+                    match load_bundle_dir(&path) {
+                        Some(clip) => clips.push(clip),
+                        None => log::debug!("Not a clip that can be shown: {}", path.display()),
                     }
                 } else if is_standalone_video(&path)
                     && let Some(clip) = adopt_standalone_video(&path)
@@ -193,6 +207,12 @@ impl ClipLibrary {
             }
         }
         clips.sort_by(|a, b| b.created_utc.cmp(&a.created_utc));
+        log::info!(
+            "{} clips and recordings in {}, listed in {} ms",
+            clips.len(),
+            root.display(),
+            started.elapsed().as_millis()
+        );
         Self { root, clips }
     }
 
