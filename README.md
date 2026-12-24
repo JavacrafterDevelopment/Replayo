@@ -17,6 +17,7 @@ A Windows-first Rust game clipping and multi-track recording studio inspired by 
   - Numbers follow the tracks in the clip: without voice chat, for example, the microphone is `A3 - Mic Input`.
   - Opening any clip in Replayo's embedded FilmCraft tab loads all tracks directly onto a cohesive timeline for editing, mixing, and export inside the same window.
   - Exports are saved to `Videos\Replayo` unless you pick another folder. An export never replaces an earlier one there: a second one with the same name gets `_2`.
+- **Detailed Log**: `%LOCALAPPDATA%\Replayo\logs\replayo.log` (`data\logs` for portable copies) tells which graphics card and driver were found, whether the card can record and why not, how many frames were captured and lost every ten seconds, and what sound, hotkeys, clips, updates and the editor did. `replayo.1.log` and `replayo.2.log` are the runs before. It never contains keys other than Replayo's hotkeys.
 - **Portable & MSI Installer + Self-Update**:
   - Updates install in a small window while Replayo starts, without an administrator prompt.
   - Portable zip (`Replayo-windows-x64.zip` with `launcher-manifest.json` + SHA-256 verification) compatible with **Javacrafter Launcher** and Replayo's startup updater (`updates` branch `update.json`).

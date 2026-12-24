@@ -9,11 +9,11 @@
 //! A full file becomes `replayo.older.log` and a new one is started, so the newest lines are always
 //! there. The logs of the last two runs are kept too.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use craft::platform::logs::{Filter, LogFile, LogNames, format_line, rotate};
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -28,6 +28,9 @@ const HEAD_BYTES: usize = 48 << 10;
 const MAX_EARLY_BYTES: usize = 1 << 20;
 /// Shortest time between two requests to put the file on the disk.
 const DISK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Longest wait for a copy of Replayo that is ending.
+const OTHER_COPY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const OPENED: &str = "=== Replayo";
 const CLOSED: &str = "=== Replayo closed normally";
@@ -187,11 +190,15 @@ pub fn start() -> ReplayoLog {
 }
 
 impl ReplayoLog {
-    /// Opens the log file in `dir` and says which program this is.
-    pub fn open(&self, dir: &Path, version: &str) {
+    /// Opens the log file in `dir` and says which program this is. `replaces_copy` means that
+    /// another copy, which still writes to the file, is about to end.
+    pub fn open(&self, dir: &Path, version: &str, replaces_copy: bool) {
         let Some(logger) = self.0 else {
             return;
         };
+        if replaces_copy {
+            wait_until_free(dir, OTHER_COPY_TIMEOUT);
+        }
         let opened = rotate(dir, LogNames::new("replayo"));
         let usual = opened.as_ref().is_ok_and(|log| log.path == dir.join("replayo.log"));
         if usual {
@@ -227,6 +234,23 @@ impl ReplayoLog {
             log::warn!("The log is not forced to the disk: {err}");
         }
     }
+}
+
+/// Waits until no other copy of Replayo writes to the log in `dir`.
+fn wait_until_free(dir: &Path, timeout: Duration) {
+    let Ok(lock) = File::open(dir.join("replayo.lock")) else {
+        return;
+    };
+    let started = Instant::now();
+    while let Err(TryLockError::WouldBlock) = lock.try_lock() {
+        if started.elapsed() >= timeout {
+            log::warn!("Another copy still writes to the log after {} ms", timeout.as_millis());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = lock.unlock();
+    log::debug!("The log was free after {} ms", started.elapsed().as_millis());
 }
 
 /// The last line of a run that ends as it should.
@@ -347,6 +371,22 @@ mod tests {
         assert!(!ended(&format!("INFO Replayo 0.3.2\n{filling}")), "0.3.2 never says that it closes");
         std::fs::remove_file(&path).unwrap();
         assert!(!ended_without_closing(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_usual_file_is_used_once_the_other_copy_has_ended() {
+        let dir = temp_dir("waiting");
+        let other = rotate(&dir, LogNames::new("replayo")).unwrap();
+        wait_until_free(&dir, Duration::from_millis(100));
+        assert_ne!(rotate(&dir, LogNames::new("replayo")).unwrap().path, dir.join("replayo.log"));
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(other);
+        });
+        wait_until_free(&dir, Duration::from_secs(20));
+        assert_eq!(rotate(&dir, LogNames::new("replayo")).unwrap().path, dir.join("replayo.log"));
+        ending.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

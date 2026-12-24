@@ -170,7 +170,7 @@ fn main() -> eframe::Result {
         // The other copy lets go of its log and its program file only as its process ends.
         std::thread::sleep(Duration::from_millis(500));
     }
-    log.open(&logs_dir, APP_VERSION);
+    log.open(&logs_dir, APP_VERSION, reason.replaces_running_copy());
     log_start(&args);
     cleanup_after_update();
     let forced_mode = parse_graphics_arg(&args);
