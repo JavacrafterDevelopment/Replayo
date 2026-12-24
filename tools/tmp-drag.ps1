@@ -18,6 +18,7 @@ public static class Drag {
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint p);
   static Drag() { SetProcessDPIAware(); timeBeginPeriod(1); SystemParametersInfo(0x25, 1, IntPtr.Zero, 0); }
   public static void Place(IntPtr h, int w, int t) { ShowWindow(h, 9); SetWindowPos(h, IntPtr.Zero, 10, 10, w, t, 0x40); SetForegroundWindow(h); Thread.Sleep(700); }
+  public static void PlaceAt(IntPtr h, int x, int y, int w, int t) { ShowWindow(h, 9); SetWindowPos(h, IntPtr.Zero, x, y, w, t, 0x40); SetForegroundWindow(h); Thread.Sleep(700); }
   public static void Click(IntPtr h, int x, int y) { RECT r; GetWindowRect(h, out r); SetCursorPos(r.L + x, r.T + y); Thread.Sleep(80); mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(60); mouse_event(4,0,0,0,UIntPtr.Zero); Thread.Sleep(150); }
   // Drags by the title bar for `ms`, one mouse step every 4 ms, and samples how far the window is behind the pointer.
   public static string Run(IntPtr h, int ms) {
@@ -88,22 +89,38 @@ function Try-Copy($name, $dir, $buffer) {
   Get-Process Replayo -EA 0 | Stop-Process -Force
   Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "Window drawn by|did not react|graphics mode|Showing|closed" | Select-Object -Last 14
 }
-Remove-Item Env:REPLAYO_NO_GATE -EA 0
-Try-Copy "gate" $New $false
-$log = (Get-ChildItem $New -Recurse -Filter replayo.log | Select-Object -First 1).FullName
-Copy-Item $log gate.log
-$env:REPLAYO_NO_GATE = "1"
-Try-Copy "nogate" $New $false
-Copy-Item $log nogate.log
-Remove-Item Env:REPLAYO_NO_GATE
-Try-Copy "gate" $New $true
-foreach ($f in "gate.log", "nogate.log") {
-  "=== $f"
-  $l = Get-Content $f | Select-String "PASS|Showing"
-  "passes: $($l.Count)"
-  $e = ($l | Select-String "Showing Editor" | Select-Object -Last 1).LineNumber
-  $at = [Array]::FindIndex([string[]]$l, [Predicate[string]]{ param($x) $x -match "Showing Editor" })
-  "--- before the editor"; $l[[Math]::Max(0, $at - 90)..($at)] | % { $_.Line.Substring(0, [Math]::Min(420, $_.Line.Length)) }
-  "--- end"; $l | Select-Object -Last 70 | % { $_.Line.Substring(0, [Math]::Min(420, $_.Line.Length)) }
+try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { "resolution: $_" }
+Start-Sleep 3
+"screen: " + [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+function Open($name) {
+  $script:exe = (Get-ChildItem $New -Recurse -Filter Replayo.exe | Select-Object -First 1).FullName
+  $script:data = Join-Path (Split-Path $exe) "data"
+  New-Item -ItemType Directory -Force $data | Out-Null
+  '{"onboardingCompleted":true,"capture":{"autoStartReplayBuffer":false}}' | Set-Content "$data\settings.json"
+  Start-Process $exe; Start-Sleep 18
+  (Get-Process Replayo | ? { $_.MainWindowTitle -eq "Replayo" } | Select-Object -First 1).MainWindowHandle
+}
+function Close-It { Get-Process Replayo -EA 0 | % { $_.CloseMainWindow() | Out-Null }; Start-Sleep 5; Get-Process Replayo -EA 0 | Stop-Process -Force }
+$h = Open
+[Drag]::Place($h, 1000, 640); Measure-Drag "library, on screen" $h
+[Drag]::PlaceAt($h, 1500, 10, 1000, 640); Measure-Drag "library, over the edge" $h
+[Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 20
+Measure-Drag "editor, on screen" $h
+Shot "editor"
+Close-It
+$env:RUST_LOG = "info,eframe=trace,egui_winit=trace,winit=trace"
+$h = Open
+[Drag]::Place($h, 1000, 640); "at " + (Get-Date -Format HH:mm:ss.fff); Measure-Drag "traced, on screen" $h; "at " + (Get-Date -Format HH:mm:ss.fff)
+[Drag]::PlaceAt($h, 1500, 10, 1000, 640); "at " + (Get-Date -Format HH:mm:ss.fff); Measure-Drag "traced, over the edge" $h; "at " + (Get-Date -Format HH:mm:ss.fff)
+Copy-Item "$data\logs\replayo.log" traced.log
+Close-It
+$l = Get-Content traced.log
+"lines: $($l.Count)"
+$last = ""; $n = 0
+foreach ($x in $l) {
+  $m = $x.Substring([Math]::Min(24, $x.Length)); if ($m.Length -gt 230) { $m = $m.Substring(0, 230) }
+  if ($m -eq $last) { $n++; continue }
+  if ($n) { "T   ... $n more" }; $n = 0; $last = $m
+  "T " + $x.Substring([Math]::Min(11, $x.Length), [Math]::Min(13, [Math]::Max(0, $x.Length - 11))) + $m
 }
 exit 0
