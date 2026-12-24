@@ -492,7 +492,7 @@ impl eframe::App for ReplayoApp {
         self.poll_startup_scan();
         self.process_capture_events();
         self.process_update_state(ctx);
-        self.poll_hotkey_recorder();
+        self.poll_hotkey_recorder(ctx);
         // The first frame is on screen by the second pass.
         if ctx.cumulative_frame_nr() > 0
             && let Ok(mut splash) = self.splash.lock()
@@ -776,12 +776,14 @@ impl ReplayoApp {
     }
 
     /// Follows the hotkey the user is pressing in Settings, until it is complete or they leave.
-    fn poll_hotkey_recorder(&mut self) {
+    fn poll_hotkey_recorder(&mut self, ctx: &egui::Context) {
         if self.settings_state.hotkey_target.is_none() {
             return;
         }
         if self.tab == AppTab::Settings {
             self.settings_state.recorder = self.capture.hotkeys().poll_recorder();
+            // The window itself hears nothing of media keys.
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else {
             self.capture.hotkeys().cancel_recorder();
             self.settings_state.hotkey_target = None;
