@@ -8,6 +8,7 @@ pub(crate) mod control;
 mod files;
 mod frame;
 mod gpu;
+pub use gpu::{GpuUnavailable, PreparedGpu, prepare_gpu};
 mod input;
 mod keys;
 mod playback;

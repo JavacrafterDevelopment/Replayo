@@ -55,6 +55,8 @@ pub fn show_settings_view(
             ui.add_space(12.0);
             dirty |= show_custom_games_card(ui, view, settings);
             ui.add_space(12.0);
+            dirty |= show_editor_card(ui, settings);
+            ui.add_space(12.0);
             show_storage_card(ui, settings, &mut action);
             ui.add_space(12.0);
             dirty |=
@@ -602,6 +604,31 @@ fn show_custom_games_card(
         });
     });
     dirty
+}
+
+fn show_editor_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool {
+    let pal = palette(ui.ctx());
+    card_frame(ui.ctx())
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("FilmCraft Editor")
+                    .size(15.5)
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            ui.label(
+                RichText::new("Turn this off if opening the editor closes Replayo. Takes effect the next time Replayo starts.")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut settings.editor_graphics,
+                "Use the graphics card for preview and export",
+            )
+            .changed()
+        })
+        .inner
 }
 
 fn show_storage_card(

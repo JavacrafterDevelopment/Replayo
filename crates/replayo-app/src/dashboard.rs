@@ -1,5 +1,5 @@
-//! Clip & Recording Dashboard rendered as a responsive grid of hover-to-scrub clip boxes
-//! with instant filtering, favorites, rename/delete, adaptive Light/Dark/System theme,
+//! Clip & Recording Dashboard: a grid of large hover-to-scrub clip cards under month and day
+//! headings, with instant filtering, favorites, rename/delete, adaptive Light/Dark/System theme,
 //! and one-click FilmCraft opening.
 
 use std::collections::{HashMap, HashSet};
@@ -7,17 +7,20 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align2, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Label, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Button, Color32, ColorImage, CornerRadius, FontId, Id, Pos2, Rect, Response, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    UiBuilder, Vec2,
 };
 use replayo_capture::CaptureStatus;
 use replayo_core::filmstrip::{
-    DEFAULT_FRAME_COUNT, Filmstrip, generate_filmstrip_from_mp4, load_filmstrip,
+    DEFAULT_FRAME_COUNT, Filmstrip, FilmstripFrame, generate_filmstrip_from_mp4, load_filmstrip,
+    load_or_create_poster,
 };
-use replayo_core::library::{AudioStemKind, ClipEntry, ClipKind, ClipLibrary, ClipSort};
+use replayo_core::library::{ClipEntry, ClipKind, ClipLibrary, ClipSection, ClipSort, group_clips};
 
-use crate::theme::{card_frame, format_duration, palette, pill_badge};
+use crate::theme::{ThemePalette, card_frame, format_duration, palette, semibold};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTab {
@@ -30,7 +33,6 @@ pub enum FilterTab {
 pub enum DashboardAction {
     OpenInFilmcraft(Box<ClipEntry>),
     SaveClipNow,
-    ToggleRecording,
     OpenCaptureStudio,
     ToggleFavorite(String),
     RenameClip(String, String),
@@ -39,18 +41,38 @@ pub enum DashboardAction {
     RefreshLibrary,
 }
 
-/// Clip previews kept loaded. One holds 16 thumbnails, about 4 MB.
+/// Clip previews kept loaded. One holds a still and 16 thumbnails, about 5 MB.
 const MAX_LOADED_STRIPS: usize = 24;
+
+/// The narrowest a card gets before the grid drops a column.
+const MIN_CARD_WIDTH: f32 = 300.0;
+const CARD_SPACING: f32 = 16.0;
+const CARD_FOOTER_HEIGHT: f32 = 60.0;
+const CARD_ACTION_WIDTH: f32 = 84.0;
+const CARD_ROUNDING: u8 = 7;
+const HEADING_HEIGHT: f32 = 44.0;
+const CAPTION_HEIGHT: f32 = 32.0;
 
 struct StripJob {
     clip_id: String,
     video_path: PathBuf,
     strip_path: PathBuf,
+    poster_path: PathBuf,
+    /// The moment of the video the still shows.
+    poster_ms: u64,
 }
 
-struct StripReady {
-    clip_id: String,
-    strip: Option<Filmstrip>,
+/// What the loader sends back for a clip: its scrub frames first, then its sharper still.
+enum PreviewReady {
+    Strip(String, Option<Filmstrip>),
+    Poster(String, FilmstripFrame),
+}
+
+/// The pictures of one clip on the grid.
+#[derive(Default)]
+struct ClipPreview {
+    frames: Vec<TextureHandle>,
+    poster: Option<TextureHandle>,
 }
 
 pub struct DashboardState {
@@ -60,19 +82,19 @@ pub struct DashboardState {
     pub sort: ClipSort,
     pub rename_target: Option<(String, String)>,
     pub confirm_delete: Option<String>,
-    textures: HashMap<String, Vec<TextureHandle>>,
+    previews: HashMap<String, ClipPreview>,
     /// The frame each loaded clip was last on screen, to unload the ones scrolled away longest.
     last_shown: HashMap<String, u64>,
     requested: HashSet<String>,
     failed: HashSet<String>,
     job_tx: Sender<StripJob>,
-    ready_rx: Receiver<StripReady>,
+    ready_rx: Receiver<PreviewReady>,
 }
 
 impl DashboardState {
     pub fn new(ctx: &egui::Context) -> Self {
         let (job_tx, job_rx) = channel::<StripJob>();
-        let (ready_tx, ready_rx) = channel::<StripReady>();
+        let (ready_tx, ready_rx) = channel::<PreviewReady>();
         let wake = ctx.clone();
 
         let _ = thread::Builder::new()
@@ -91,11 +113,14 @@ impl DashboardState {
                             None
                         }
                     });
-                    let _ = ready_tx.send(StripReady {
-                        clip_id: job.clip_id,
-                        strip: loaded,
-                    });
+                    let _ = ready_tx.send(PreviewReady::Strip(job.clip_id.clone(), loaded));
                     wake.request_repaint();
+                    if let Ok(poster) =
+                        load_or_create_poster(&job.video_path, &job.poster_path, job.poster_ms)
+                    {
+                        let _ = ready_tx.send(PreviewReady::Poster(job.clip_id, poster));
+                        wake.request_repaint();
+                    }
                 }
             });
 
@@ -106,7 +131,7 @@ impl DashboardState {
             sort: ClipSort::Newest,
             rename_target: None,
             confirm_delete: None,
-            textures: HashMap::new(),
+            previews: HashMap::new(),
             last_shown: HashMap::new(),
             requested: HashSet::new(),
             failed: HashSet::new(),
@@ -116,33 +141,36 @@ impl DashboardState {
     }
 
     pub fn invalidate_clip(&mut self, clip_id: &str) {
-        self.textures.remove(clip_id);
+        self.previews.remove(clip_id);
         self.last_shown.remove(clip_id);
         self.requested.remove(clip_id);
         self.failed.remove(clip_id);
     }
 
-    fn poll_ready_strips(&mut self, ctx: &egui::Context) {
+    fn poll_ready_previews(&mut self, ctx: &egui::Context) {
+        let load = |name: String, frame: &FilmstripFrame| {
+            let size = [frame.width as usize, frame.height as usize];
+            let image = ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
+            ctx.load_texture(name, image, TextureOptions::LINEAR)
+        };
         while let Ok(msg) = self.ready_rx.try_recv() {
-            if let Some(strip) = msg.strip
-                && !strip.frames.is_empty()
-            {
-                let mut handles = Vec::with_capacity(strip.frames.len());
-                for (i, f) in strip.frames.into_iter().enumerate() {
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [f.width as usize, f.height as usize],
-                        &f.rgba,
-                    );
-                    let tex = ctx.load_texture(
-                        format!("clip_{}_{}", msg.clip_id, i),
-                        img,
-                        TextureOptions::LINEAR,
-                    );
-                    handles.push(tex);
+            match msg {
+                // A clip unloaded or deleted since it was asked for stays unloaded.
+                PreviewReady::Strip(id, _) | PreviewReady::Poster(id, _)
+                    if !self.requested.contains(&id) => {}
+                PreviewReady::Strip(id, Some(strip)) if !strip.frames.is_empty() => {
+                    let frames = strip.frames.iter().enumerate();
+                    self.previews.entry(id.clone()).or_default().frames = frames
+                        .map(|(i, frame)| load(format!("clip_{id}_{i}"), frame))
+                        .collect();
                 }
-                self.textures.insert(msg.clip_id, handles);
-            } else {
-                self.failed.insert(msg.clip_id);
+                PreviewReady::Strip(id, _) => {
+                    self.failed.insert(id);
+                }
+                PreviewReady::Poster(id, poster) => {
+                    let texture = load(format!("clip_{id}_poster"), &poster);
+                    self.previews.entry(id).or_default().poster = Some(texture);
+                }
             }
         }
     }
@@ -156,12 +184,12 @@ impl DashboardState {
     /// Unloads the previews that have been off screen longest once more than
     /// [`MAX_LOADED_STRIPS`] are loaded; they load again when scrolled back to.
     fn unload_hidden_strips(&mut self, frame: u64) {
-        let excess = self.textures.len().saturating_sub(MAX_LOADED_STRIPS);
+        let excess = self.previews.len().saturating_sub(MAX_LOADED_STRIPS);
         if excess == 0 {
             return;
         }
         let mut hidden: Vec<(u64, String)> = self
-            .textures
+            .previews
             .keys()
             .map(|id| (self.last_shown.get(id).copied().unwrap_or(0), id.clone()))
             .filter(|(shown, _)| *shown != frame)
@@ -173,17 +201,15 @@ impl DashboardState {
     }
 
     fn ensure_strip_requested(&mut self, clip: &ClipEntry) {
-        if self.textures.contains_key(&clip.id)
-            || self.requested.contains(&clip.id)
-            || self.failed.contains(&clip.id)
-        {
+        if !self.requested.insert(clip.id.clone()) {
             return;
         }
-        self.requested.insert(clip.id.clone());
         let _ = self.job_tx.send(StripJob {
             clip_id: clip.id.clone(),
             video_path: clip.video_path.clone(),
             strip_path: clip.filmstrip_path.clone(),
+            poster_path: clip.poster_path(),
+            poster_ms: clip.duration_ms / 2,
         });
     }
 }
@@ -194,13 +220,8 @@ pub fn show_dashboard(
     library: &ClipLibrary,
     capture_status: &CaptureStatus,
 ) -> Option<DashboardAction> {
-    state.poll_ready_strips(ui.ctx());
+    state.poll_ready_previews(ui.ctx());
     let mut action = None;
-
-    show_active_game_hero(ui, capture_status, &mut action);
-    ui.add_space(10.0);
-    show_filter_toolbar(ui, state, library, &mut action);
-    ui.add_space(10.0);
 
     let kind_filter = match state.filter_tab {
         FilterTab::All | FilterTab::FavoritesOnly => None,
@@ -216,31 +237,26 @@ pub fn show_dashboard(
         state.sort,
     );
 
+    show_filter_toolbar(ui, state, library, clips.len(), &mut action);
+    ui.add_space(6.0);
+
     if clips.is_empty() {
         show_empty_library_card(ui, library.clips.is_empty(), capture_status, &mut action);
         return action;
     }
 
+    let sections = group_clips(&clips, state.sort);
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let avail = ui.available_width().max(240.0);
-            let spacing = 14.0;
-            let target_box_w = 270.0;
-            let cols =
-                (((avail + spacing) / (target_box_w + spacing)).floor() as usize).clamp(1, 5);
-            let card_w = ((avail - spacing * ((cols - 1) as f32)) / (cols as f32))
-                .floor()
-                .max(220.0);
-
-            for row in clips.chunks(cols) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = spacing;
-                    for clip in row {
-                        show_clip_box(ui, state, clip, card_w, &mut action);
-                    }
-                });
-                ui.add_space(spacing);
+        .show_viewport(ui, |ui, viewport| {
+            let grid = GridSize::for_width(ui.available_width());
+            let (rows, height) = grid_rows(&sections, grid);
+            ui.set_height(height);
+            let origin = ui.min_rect().min;
+            for row in &rows {
+                if row.top < viewport.bottom() && row.top + row.height(grid) > viewport.top() {
+                    show_grid_row(ui, state, row, origin, grid, &mut action);
+                }
             }
         });
     state.unload_hidden_strips(ui.ctx().cumulative_frame_nr());
@@ -248,151 +264,158 @@ pub fn show_dashboard(
     action
 }
 
-fn active_tracks_summary(status: &CaptureStatus) -> String {
-    let mut tracks: Vec<String> = Vec::new();
-    if let Some(game) = &status.detected_game {
-        tracks.push(game.name.clone());
-    } else if let Some(ov) = &status.target_override {
-        tracks.push(if ov.title.trim().is_empty() {
-            ov.exe_name.clone()
-        } else {
-            ov.title.clone()
-        });
-    }
-    if let Some(voice) = status.open_voice_apps.first() {
-        tracks.push(voice.name.clone());
-    }
-    tracks.push("System Audio".to_owned());
-    tracks.push("Mic".to_owned());
-    tracks.join(" • ")
+/// The columns and card size of the grid at its current width.
+#[derive(Clone, Copy)]
+struct GridSize {
+    columns: usize,
+    card: Vec2,
 }
 
-fn show_active_game_hero(
+impl GridSize {
+    fn for_width(available: f32) -> Self {
+        let available = available.max(MIN_CARD_WIDTH);
+        let fitting = ((available + CARD_SPACING) / (MIN_CARD_WIDTH + CARD_SPACING)).floor();
+        let columns = (fitting as usize).clamp(1, 5);
+        let gaps = CARD_SPACING * (columns - 1) as f32;
+        let width = ((available - gaps) / columns as f32).floor();
+        Self {
+            columns,
+            card: Vec2::new(width, (width * 0.62).round() + CARD_FOOTER_HEIGHT),
+        }
+    }
+
+    fn column_x(self, column: usize) -> f32 {
+        column as f32 * (self.card.x + CARD_SPACING)
+    }
+}
+
+/// The day and game written above the first card of a group.
+struct Caption<'a> {
+    column: usize,
+    title: &'a str,
+    detail: &'a str,
+}
+
+enum RowContent<'a> {
+    Heading(&'a str),
+    Cards {
+        captions: Vec<Caption<'a>>,
+        clips: Vec<&'a ClipEntry>,
+    },
+}
+
+struct GridRow<'a> {
+    top: f32,
+    content: RowContent<'a>,
+}
+
+impl GridRow<'_> {
+    fn height(&self, grid: GridSize) -> f32 {
+        match &self.content {
+            RowContent::Heading(_) => HEADING_HEIGHT,
+            RowContent::Cards { captions, .. } if captions.is_empty() => grid.card.y,
+            RowContent::Cards { .. } => CAPTION_HEIGHT + grid.card.y,
+        }
+    }
+}
+
+/// Places the cards of `sections` in rows, and returns those with their total height. Groups
+/// follow each other within a row, so a day with one clip does not leave the rest of it empty.
+fn grid_rows<'a>(sections: &'a [ClipSection<'a>], grid: GridSize) -> (Vec<GridRow<'a>>, f32) {
+    let mut rows = Vec::new();
+    let mut top = 0.0;
+    let mut push = |content: RowContent<'a>, gap: f32| {
+        let row = GridRow { top, content };
+        top += row.height(grid) + gap;
+        rows.push(row);
+    };
+    for section in sections {
+        if let Some(heading) = &section.heading {
+            push(RowContent::Heading(heading), 0.0);
+        }
+        let mut captions = Vec::new();
+        let mut clips = Vec::with_capacity(grid.columns);
+        for group in &section.groups {
+            for (i, clip) in group.clips.iter().enumerate() {
+                if i == 0 && !group.title.is_empty() {
+                    captions.push(Caption {
+                        column: clips.len(),
+                        title: &group.title,
+                        detail: &group.detail,
+                    });
+                }
+                clips.push(*clip);
+                if clips.len() == grid.columns {
+                    let content = RowContent::Cards {
+                        captions: std::mem::take(&mut captions),
+                        clips: std::mem::take(&mut clips),
+                    };
+                    push(content, CARD_SPACING);
+                }
+            }
+        }
+        if !clips.is_empty() {
+            push(RowContent::Cards { captions, clips }, CARD_SPACING);
+        }
+    }
+    (rows, top)
+}
+
+fn show_grid_row(
     ui: &mut Ui,
-    status: &CaptureStatus,
+    state: &mut DashboardState,
+    row: &GridRow<'_>,
+    origin: Pos2,
+    grid: GridSize,
     action: &mut Option<DashboardAction>,
 ) {
     let pal = palette(ui.ctx());
-    let active_tracks = active_tracks_summary(status);
+    let top = origin.y + row.top;
+    let (captions, clips) = match &row.content {
+        RowContent::Heading(text) => {
+            ui.painter().text(
+                Pos2::new(origin.x + 2.0, top + HEADING_HEIGHT * 0.5),
+                Align2::LEFT_CENTER,
+                text,
+                semibold(ui.ctx(), 19.0),
+                pal.text_primary,
+            );
+            return;
+        }
+        RowContent::Cards { captions, clips } => (captions, clips),
+    };
 
-    Frame::new()
-        .fill(pal.bg_card)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let (badge_txt, dot_col, game_title, sub_txt) =
-                    if let Some(ov) = &status.target_override {
-                        (
-                            "LOCKED TARGET",
-                            pal.accent_cyan,
-                            if ov.title.trim().is_empty() {
-                                ov.exe_name.clone()
-                            } else {
-                                ov.title.clone()
-                            },
-                            format!("{} • Active tracks: {active_tracks}", ov.exe_name),
-                        )
-                    } else if let Some(game) = &status.detected_game {
-                        (
-                            "GAME DETECTED",
-                            pal.accent_green,
-                            game.name.clone(),
-                            format!(
-                                "{} (PID {}) • Active tracks: {active_tracks}",
-                                game.exe_name, game.pid
-                            ),
-                        )
-                    } else {
-                        (
-                            "STANDBY CAPTURE",
-                            pal.accent_amber,
-                            "No game open — Desktop buffer active".to_owned(),
-                            format!(
-                                "Anti-cheat safe capture • Active tracks: {active_tracks}"
-                            ),
-                        )
-                    };
+    for (i, caption) in captions.iter().enumerate() {
+        let end = captions.get(i + 1).map_or(clips.len(), |next| next.column);
+        let left = grid.column_x(caption.column);
+        let mut job = LayoutJob {
+            wrap: TextWrapping::truncate_at_width(grid.column_x(end) - CARD_SPACING - left),
+            ..LayoutJob::default()
+        };
+        let title = TextFormat::simple(semibold(ui.ctx(), 15.0), pal.text_primary);
+        job.append(caption.title, 0.0, title);
+        let detail = TextFormat::simple(FontId::proportional(14.0), pal.text_secondary);
+        job.append(caption.detail, 8.0, detail);
+        let galley = ui.painter().layout_job(job);
+        let at = Pos2::new(
+            origin.x + left + 2.0,
+            top + (CAPTION_HEIGHT - 4.0 - galley.size().y) * 0.5,
+        );
+        ui.painter().galley(at, galley, pal.text_primary);
+    }
 
-                pill_badge(ui, badge_txt, dot_col);
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(game_title)
-                            .size(15.0)
-                            .strong()
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(sub_txt)
-                            .size(11.5)
-                            .color(pal.text_secondary),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_rec = status.recording_secs > 0.0
-                        || matches!(status.mode, replayo_capture::CaptureMode::PlainRecording);
-                    let rec_label = if is_rec {
-                        format!(
-                            "Stop Recording ({})",
-                            format_duration(status.recording_secs)
-                        )
-                    } else {
-                        "Record Session".to_owned()
-                    };
-                    let (rec_fill, rec_text) = if is_rec {
-                        (pal.accent_crimson, Color32::WHITE)
-                    } else {
-                        (pal.bg_elevated, pal.text_primary)
-                    };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(rec_label).strong().color(rec_text))
-                                .fill(rec_fill)
-                                .stroke(Stroke::new(1.0, pal.border_subtle))
-                                .corner_radius(CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
-                        *action = Some(DashboardAction::ToggleRecording);
-                    }
-
-                    let clip_label = format!("Clip Last {}s", status.target_buffer_secs);
-                    if ui
-                        .add(
-                            Button::new(RichText::new(clip_label).strong().color(Color32::WHITE))
-                                .fill(pal.accent_violet)
-                                .corner_radius(CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
-                        *action = Some(DashboardAction::SaveClipNow);
-                    }
-
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Audio & Target").color(pal.text_secondary),
-                            )
-                            .fill(pal.bg_card_alt)
-                            .stroke(Stroke::new(1.0, pal.border_subtle))
-                            .corner_radius(CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
-                        *action = Some(DashboardAction::OpenCaptureStudio);
-                    }
-                });
-            });
-        });
+    let cards_top = if captions.is_empty() { top } else { top + CAPTION_HEIGHT };
+    for (column, clip) in clips.iter().enumerate() {
+        let min = Pos2::new(origin.x + grid.column_x(column), cards_top);
+        show_clip_card(ui, state, clip, Rect::from_min_size(min, grid.card), action);
+    }
 }
 
 fn show_filter_toolbar(
     ui: &mut Ui,
     state: &mut DashboardState,
     library: &ClipLibrary,
+    shown: usize,
     action: &mut Option<DashboardAction>,
 ) {
     let pal = palette(ui.ctx());
@@ -480,385 +503,394 @@ fn show_filter_toolbar(
             {
                 *action = Some(DashboardAction::RefreshLibrary);
             }
+            let room = ui.available_width();
             ui.add(
                 egui::TextEdit::singleline(&mut state.search_query)
-                    .desired_width(210.0)
+                    .desired_width(room.min(210.0))
                     .hint_text("Search clips or games..."),
             );
+            // The narrowest window has no room for the count beside the filters.
+            if room > 300.0 {
+                let count = if shown == 1 { "1 item".to_owned() } else { format!("{shown} items") };
+                ui.label(RichText::new(count).size(12.5).color(pal.text_muted));
+            }
         });
     });
 }
 
-/// Renders a single uniform-width clip box strictly constrained to `card_w` so multiple
-/// clip boxes sit cleanly side-by-side in a responsive multi-column grid.
-fn show_clip_box(
+/// One clip: its picture (scrubbed by moving the mouse across it), and below it the title, game
+/// and file size beside the Edit button.
+fn show_clip_card(
     ui: &mut Ui,
     state: &mut DashboardState,
     clip: &ClipEntry,
-    card_w: f32,
+    card: Rect,
     action: &mut Option<DashboardAction>,
 ) {
     let pal = palette(ui.ctx());
-    let inner_w = (card_w - 20.0).max(160.0);
-    let thumb_h = (inner_w * 9.0 / 16.0).round().max(115.0);
-    let box_h = thumb_h + 132.0;
+    let id = Id::unique(("clip_card", &clip.id));
+    let picture = card.with_max_y(card.bottom() - CARD_FOOTER_HEIGHT);
+    let footer = card.with_min_y(picture.bottom());
+    state.note_shown(clip, ui.ctx().cumulative_frame_nr());
 
-    ui.allocate_ui_with_layout(
-        Vec2::new(card_w, box_h),
-        egui::Layout::top_down(egui::Align::LEFT),
-        |ui| {
-            ui.set_min_width(card_w);
-            ui.set_max_width(card_w);
-
-            Frame::new()
-                .fill(pal.bg_card)
-                .stroke(Stroke::new(1.0, pal.border_subtle))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(inner_w, thumb_h), Sense::click());
-                    if ui.is_rect_visible(rect) {
-                        state.note_shown(clip, ui.ctx().cumulative_frame_nr());
-                    }
-                    draw_scrub_preview(ui, rect, &resp, state.textures.get(&clip.id), clip);
-
-                    if resp.clicked() {
-                        *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
-                    }
-
-                    ui.add_space(8.0);
-                    show_tile_metadata(ui, state, clip, inner_w, action);
-                });
-        },
-    );
-}
-
-fn draw_scrub_preview(
-    ui: &Ui,
-    rect: Rect,
-    resp: &egui::Response,
-    textures: Option<&Vec<TextureHandle>>,
-    clip: &ClipEntry,
-) {
-    let pal = palette(ui.ctx());
-    let painter = ui.painter_at(rect);
-    let rounding = CornerRadius::same(8);
-    painter.rect_filled(rect, rounding, pal.media_backdrop);
-
+    ui.painter().rect_filled(card, CARD_ROUNDING, pal.bg_card);
+    let resp = ui
+        .interact(picture, id.with("picture"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.context_menu(|ui| clip_menu(ui, state, clip, action));
     let hover_t = resp
         .hover_pos()
-        .filter(|pos| rect.contains(*pos))
-        .map(|pos| ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0));
+        .map(|pos| ((pos.x - picture.left()) / picture.width()).clamp(0.0, 1.0));
+    let waiting = if state.failed.contains(&clip.id) { "No preview" } else { "Loading preview..." };
+    draw_picture(ui, picture, hover_t, state.previews.get(&clip.id), clip, waiting);
+    let hovered = ui.rect_contains_pointer(card);
+    if resp.clicked() {
+        *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
+    }
+    show_picture_buttons(ui, state, clip, picture, hovered, action);
+    show_footer(ui, state, clip, footer, action);
 
-    if let Some(frames) = textures.filter(|v| !v.is_empty()) {
-        let idx = if let Some(t) = hover_t {
-            ((t * ((frames.len() - 1) as f32)).round() as usize).min(frames.len() - 1)
-        } else {
-            frames.len() / 2
-        };
-        let tex = &frames[idx];
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+    let border = if hovered { pal.accent_violet } else { pal.border_subtle };
+    ui.painter().rect_stroke(card, CARD_ROUNDING, Stroke::new(1.0, border), StrokeKind::Inside);
+}
+
+/// The part of a `source`-sized picture that fills `target` without stretching it.
+fn cover_uv(source: Vec2, target: Vec2) -> Rect {
+    let scale = (target.x / source.x.max(1.0)).max(target.y / source.y.max(1.0));
+    let shown = target / (source * scale).max(Vec2::splat(1.0));
+    Rect::from_center_size(Pos2::new(0.5, 0.5), shown.min(Vec2::splat(1.0)))
+}
+
+const ON_PICTURE: Color32 = Color32::from_rgba_premultiplied(9, 10, 13, 205);
+
+fn draw_picture(
+    ui: &Ui,
+    rect: Rect,
+    hover_t: Option<f32>,
+    preview: Option<&ClipPreview>,
+    clip: &ClipEntry,
+    waiting: &str,
+) {
+    let pal = palette(ui.ctx());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let rounding = CornerRadius {
+        nw: CARD_ROUNDING,
+        ne: CARD_ROUNDING,
+        sw: 0,
+        se: 0,
+    };
+    painter.rect_filled(rect, rounding, pal.media_backdrop);
+
+    let frames = preview.map(|p| p.frames.as_slice()).unwrap_or_default();
+    let still = preview.and_then(|p| p.poster.as_ref()).or(frames.get(frames.len() / 2));
+    let shown = match hover_t {
+        Some(t) if !frames.is_empty() => {
+            frames.get((t * (frames.len() - 1) as f32).round() as usize)
+        }
+        _ => still,
+    };
+    if let Some(texture) = shown {
+        let picture = egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
+            .with_texture(texture.id(), cover_uv(texture.size_vec2(), rect.size()));
+        painter.add(picture);
     } else {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            format!("{}\nExtracting preview...", clip.game_name),
+            waiting,
             FontId::proportional(12.5),
             Color32::from_rgb(165, 177, 200),
         );
     }
 
-    let border_col = if hover_t.is_some() {
-        pal.accent_cyan
-    } else {
-        pal.border_subtle
+    let secs = clip.duration_ms as f32 / 1000.0;
+    let length = match hover_t {
+        Some(t) => format!("{} / {}", format_duration(secs * t), format_duration(secs)),
+        None => format_duration(secs),
     };
-    painter.rect_stroke(
-        rect,
-        rounding,
-        Stroke::new(if hover_t.is_some() { 1.5 } else { 1.0 }, border_col),
-        egui::StrokeKind::Inside,
-    );
-
-    // Top-left badge (dark translucent overlay so it stays legible over any game frame)
-    let (badge_lbl, badge_col) = if hover_t.is_some() {
-        ("SCRUBBING", Color32::from_rgb(34, 211, 238))
-    } else {
-        match clip.kind {
-            ClipKind::Clip => ("CLIP", Color32::from_rgb(245, 158, 11)),
-            ClipKind::Recording => ("RECORDING", Color32::from_rgb(244, 63, 94)),
-        }
-    };
-    let badge_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(76.0, 20.0));
-    painter.rect_filled(
-        badge_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(10, 12, 18, 210),
-    );
-    painter.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        badge_lbl,
-        FontId::proportional(10.0),
-        badge_col,
-    );
-
-    // Top-right duration badge
-    let dur_secs = (clip.duration_ms as f32) / 1000.0;
-    let dur_txt = format_duration(dur_secs);
-    let dur_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 54.0, rect.top() + 8.0),
-        Vec2::new(46.0, 20.0),
-    );
-    painter.rect_filled(
-        dur_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(10, 12, 18, 210),
-    );
-    painter.text(
-        dur_rect.center(),
-        Align2::CENTER_CENTER,
-        dur_txt,
-        FontId::monospace(10.5),
-        Color32::WHITE,
-    );
-
-    // Bottom scrub timeline bar when hovering left -> right
+    picture_badge(ui, &painter, rect.right_bottom() - Vec2::splat(10.0), Align2::RIGHT_BOTTOM, &length);
+    if clip.kind == ClipKind::Recording {
+        picture_badge(ui, &painter, rect.left_top() + Vec2::splat(10.0), Align2::LEFT_TOP, "Recording");
+    }
     if let Some(t) = hover_t {
-        let strip_rect = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.bottom() - 28.0),
-            rect.max,
-        );
+        let line = rect.with_min_y(rect.bottom() - 3.0);
+        painter.rect_filled(line, 0.0, Color32::from_white_alpha(60));
         painter.rect_filled(
-            strip_rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(8, 10, 16, 215),
-        );
-
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + 10.0, rect.bottom() - 9.0),
-            Pos2::new(rect.right() - 10.0, rect.bottom() - 5.0),
-        );
-        painter.rect_filled(
-            bar_rect,
-            CornerRadius::same(2),
-            Color32::from_rgb(76, 89, 128),
-        );
-
-        let handle_x = bar_rect.left() + bar_rect.width() * t;
-        let fill_rect = Rect::from_min_max(bar_rect.min, Pos2::new(handle_x, bar_rect.max.y));
-        painter.rect_filled(
-            fill_rect,
-            CornerRadius::same(2),
-            Color32::from_rgb(139, 92, 246),
-        );
-        painter.circle_filled(
-            Pos2::new(handle_x, bar_rect.center().y),
-            5.0,
-            Color32::from_rgb(34, 211, 238),
-        );
-
-        let time_label = format!(
-            "{} / {}",
-            format_duration(dur_secs * t),
-            format_duration(dur_secs)
-        );
-        painter.text(
-            Pos2::new(rect.left() + 10.0, rect.bottom() - 19.0),
-            Align2::LEFT_CENTER,
-            time_label,
-            FontId::monospace(10.5),
-            Color32::WHITE,
-        );
-        painter.text(
-            Pos2::new(rect.right() - 10.0, rect.bottom() - 19.0),
-            Align2::RIGHT_CENTER,
-            "Click to edit",
-            FontId::proportional(10.0),
-            Color32::from_rgb(34, 211, 238),
+            line.with_max_x(line.left() + line.width() * t),
+            0.0,
+            pal.accent_violet,
         );
     }
 }
 
-fn show_tile_metadata(
+fn picture_badge(ui: &Ui, painter: &egui::Painter, at: Pos2, anchor: Align2, text: &str) {
+    let galley =
+        painter.layout_no_wrap(text.to_owned(), semibold(ui.ctx(), 12.5), Color32::WHITE);
+    let rect = anchor.anchor_size(at, galley.size() + Vec2::new(14.0, 8.0));
+    painter.rect_filled(rect, 6.0, ON_PICTURE);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}
+
+/// The favorite star and the menu button over the picture's top right corner. A clip that is not
+/// a favorite shows them only under the mouse.
+fn show_picture_buttons(
     ui: &mut Ui,
     state: &mut DashboardState,
     clip: &ClipEntry,
-    inner_w: f32,
+    picture: Rect,
+    hovered: bool,
     action: &mut Option<DashboardAction>,
 ) {
     let pal = palette(ui.ctx());
-    let is_renaming = state
-        .rename_target
-        .as_ref()
-        .is_some_and(|(id, _)| id == &clip.id);
+    let id = Id::unique(("clip_card", &clip.id));
+    let size = Vec2::splat(28.0);
+    let slot = |n: f32| {
+        let right_top = picture.right_top() + Vec2::new(-10.0 - n * 34.0, 10.0);
+        Rect::from_min_size(right_top - Vec2::new(size.x, 0.0), size)
+    };
 
-    if is_renaming {
-        if let Some((id, buf)) = state.rename_target.as_mut() {
-            let clip_id = id.clone();
-            let mut commit = false;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                let edit_res = ui.add(
-                    egui::TextEdit::singleline(buf).desired_width((inner_w - 92.0).max(80.0)),
-                );
-                if edit_res.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    commit = true;
-                }
-                if ui.small_button("Save").clicked() {
-                    commit = true;
-                }
-                if ui.small_button("X").clicked() {
-                    cancel = true;
-                }
-            });
-            if cancel {
-                state.rename_target = None;
-            } else if commit
-                && let Some((_, final_title)) = state.rename_target.take()
-            {
-                *action = Some(DashboardAction::RenameClip(clip_id, final_title));
-            }
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), id.with("menu_popup"));
+    if hovered || menu_open {
+        let resp = picture_button(ui, slot(0.0), id.with("menu"), "Clip options");
+        for dx in [-5.0, 0.0, 5.0] {
+            let dot = resp.rect.center() + Vec2::new(dx, 0.0);
+            ui.painter().circle_filled(dot, 1.7, Color32::WHITE);
         }
-    } else {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                Vec2::new((inner_w - 28.0).max(90.0), 18.0),
-                Label::new(
-                    RichText::new(&clip.title)
-                        .size(13.0)
-                        .strong()
-                        .color(pal.text_primary),
-                )
-                .truncate(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let star = if clip.favorite { "★" } else { "☆" };
-                let star_col = if clip.favorite {
-                    pal.accent_amber
-                } else {
-                    pal.text_muted
-                };
-                if ui
-                    .add(Button::new(RichText::new(star).color(star_col)).frame(false))
-                    .clicked()
-                {
-                    *action = Some(DashboardAction::ToggleFavorite(clip.id.clone()));
-                }
-            });
-        });
+        egui::Popup::menu(&resp)
+            .id(id.with("menu_popup"))
+            .show(|ui| clip_menu(ui, state, clip, action));
     }
+    if hovered || menu_open || clip.favorite {
+        let resp = picture_button(ui, slot(1.0), id.with("favorite"), "Favorite");
+        draw_star(ui, resp.rect.center(), clip.favorite, pal.accent_amber);
+        if resp.clicked() {
+            *action = Some(DashboardAction::ToggleFavorite(clip.id.clone()));
+        }
+    }
+}
 
-    ui.horizontal(|ui| {
-        ui.add(
-            Label::new(
-                RichText::new(&clip.game_name)
-                    .size(11.5)
-                    .strong()
-                    .color(pal.accent_violet),
-            )
-            .truncate(),
-        );
-        ui.label(
-            RichText::new(format!("• {}x{}", clip.width, clip.height))
-                .size(10.5)
-                .color(pal.text_muted),
-        );
+fn picture_button(ui: &Ui, rect: Rect, id: Id, name: &'static str) -> Response {
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let fill = if resp.hovered() { Color32::from_rgb(62, 66, 80) } else { ON_PICTURE };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    resp
+}
+
+fn draw_star(ui: &Ui, center: Pos2, filled: bool, color: Color32) {
+    let point = |i: usize, radius: f32| {
+        let angle = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+        center + Vec2::angled(angle) * radius
+    };
+    let outline: Vec<Pos2> =
+        (0..10).map(|i| point(i, if i % 2 == 0 { 7.5 } else { 3.4 })).collect();
+    if filled {
+        // Five kites from the center: the outline is not convex, so it cannot be filled at once.
+        for tip in (0..10).step_by(2) {
+            let kite = vec![center, outline[(tip + 9) % 10], outline[tip], outline[tip + 1]];
+            ui.painter().add(Shape::convex_polygon(kite, color, Stroke::NONE));
+        }
+    }
+    let line = if filled { color } else { Color32::WHITE };
+    ui.painter().add(Shape::closed_line(outline, Stroke::new(1.3, line)));
+}
+
+fn clip_menu(
+    ui: &mut Ui,
+    state: &mut DashboardState,
+    clip: &ClipEntry,
+    action: &mut Option<DashboardAction>,
+) {
+    ui.set_min_width(170.0);
+    if ui.button("Edit in FilmCraft").clicked() {
+        *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
+        ui.close();
+    }
+    let favorite = if clip.favorite { "Remove from favorites" } else { "Add to favorites" };
+    if ui.button(favorite).clicked() {
+        *action = Some(DashboardAction::ToggleFavorite(clip.id.clone()));
+        ui.close();
+    }
+    if ui.button("Rename").clicked() {
+        state.confirm_delete = None;
+        state.rename_target = Some((clip.id.clone(), clip.title.clone()));
+        ui.close();
+    }
+    if ui.button("Open folder").clicked() {
+        *action = Some(DashboardAction::OpenFolder(clip.folder.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Delete").clicked() {
+        state.rename_target = None;
+        state.confirm_delete = Some(clip.id.clone());
+        ui.close();
+    }
+}
+
+fn show_footer(
+    ui: &mut Ui,
+    state: &mut DashboardState,
+    clip: &ClipEntry,
+    footer: Rect,
+    action: &mut Option<DashboardAction>,
+) {
+    let inner = footer.shrink2(Vec2::new(12.0, 0.0));
+    if state.rename_target.as_ref().is_some_and(|(id, _)| *id == clip.id) {
+        footer_row(ui, inner, |ui| show_rename(ui, state, clip, action));
+    } else if state.confirm_delete.as_deref() == Some(clip.id.as_str()) {
+        footer_row(ui, inner, |ui| show_delete_question(ui, state, clip, action));
+    } else {
+        show_details(ui, clip, footer, action);
+    }
+}
+
+fn footer_row(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui)) {
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let mut row = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
+    row.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut row);
+}
+
+fn small_action(label: &str, color: Color32, fill: Color32) -> Button<'static> {
+    Button::new(RichText::new(label).size(12.5).color(color)).fill(fill).corner_radius(6)
+}
+
+fn show_rename(
+    ui: &mut Ui,
+    state: &mut DashboardState,
+    clip: &ClipEntry,
+    action: &mut Option<DashboardAction>,
+) {
+    let pal = palette(ui.ctx());
+    let cancel = ui.add(small_action("Cancel", pal.text_secondary, pal.bg_elevated)).clicked()
+        || ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let save = ui.add(small_action("Save", Color32::WHITE, pal.accent_violet)).clicked();
+    let Some((_, title)) = state.rename_target.as_mut() else {
+        return;
+    };
+    let edit_id = Id::unique(("clip_rename", &clip.id));
+    let first = ui.ctx().memory(|m| m.focused() != Some(edit_id)) && !ui.ctx().data(|d| d.get_temp(edit_id).unwrap_or(false));
+    let edit = egui::TextEdit::singleline(title).id(edit_id).desired_width(ui.available_width());
+    let edit = ui.add(edit);
+    if first {
+        ui.ctx().data_mut(|d| d.insert_temp(edit_id, true));
+        edit.request_focus();
+    }
+    let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if cancel {
+        state.rename_target = None;
+    } else if save || entered {
+        let title = std::mem::take(title);
+        state.rename_target = None;
+        *action = Some(DashboardAction::RenameClip(clip.id.clone(), title));
+    } else {
+        return;
+    }
+    ui.ctx().data_mut(|d| d.remove::<bool>(edit_id));
+}
+
+fn show_delete_question(
+    ui: &mut Ui,
+    state: &mut DashboardState,
+    clip: &ClipEntry,
+    action: &mut Option<DashboardAction>,
+) {
+    let pal = palette(ui.ctx());
+    if ui.add(small_action("Keep", pal.text_primary, pal.bg_elevated)).clicked() {
+        state.confirm_delete = None;
+    }
+    if ui.add(small_action("Delete", Color32::WHITE, pal.accent_crimson)).clicked() {
+        state.confirm_delete = None;
+        *action = Some(DashboardAction::DeleteClip(clip.id.clone()));
+    }
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(RichText::new("Delete this clip?").size(13.0).color(pal.text_primary));
     });
+}
 
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for stem in &clip.stems {
-            // Only show Discord pill if Discord audio was actually recorded on this clip.
-            if stem.kind == AudioStemKind::Discord && !stem.has_audio {
-                continue;
-            }
-            let col = match stem.kind {
-                AudioStemKind::Game => pal.accent_cyan,
-                AudioStemKind::Discord => pal.accent_discord,
-                AudioStemKind::Other => pal.accent_amber,
-                AudioStemKind::Microphone => pal.accent_green,
-            };
-            pill_badge(ui, stem.kind.short_badge(), col);
-        }
-    });
+fn show_details(
+    ui: &mut Ui,
+    clip: &ClipEntry,
+    footer: Rect,
+    action: &mut Option<DashboardAction>,
+) {
+    let pal = palette(ui.ctx());
+    let edit = footer.with_min_x(footer.right() - CARD_ACTION_WIDTH);
+    let text = footer.with_max_x(edit.left()).shrink2(Vec2::new(12.0, 0.0));
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add(
-                Button::new(RichText::new("Edit").size(11.5).strong().color(Color32::WHITE))
-                    .fill(pal.accent_violet)
-                    .corner_radius(CornerRadius::same(6)),
-            )
-            .clicked()
-        {
-            *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
-        }
+    let painter = ui.painter();
+    let line = |text: &str, font: FontId, color: Color32, width: f32| {
+        let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = TextWrapping::truncate_at_width(width);
+        painter.layout_job(job)
+    };
+    let title = line(&clip.title, semibold(ui.ctx(), 14.0), pal.text_primary, text.width());
+    let title_at = Pos2::new(text.left(), footer.center().y - 1.0 - title.size().y);
+    painter.galley(title_at, title, pal.text_primary);
 
-        if ui
-            .add(
-                Button::new(RichText::new("Rename").size(11.0).color(pal.text_secondary))
-                    .fill(pal.bg_card_alt)
-                    .stroke(Stroke::new(1.0, pal.border_subtle))
-                    .corner_radius(CornerRadius::same(6)),
-            )
-            .clicked()
-        {
-            state.rename_target = Some((clip.id.clone(), clip.title.clone()));
-        }
+    let icon = Rect::from_min_size(Pos2::new(text.left(), footer.center().y + 4.0), Vec2::splat(17.0));
+    draw_game_icon(ui, icon, &clip.game_name, pal);
+    let details = format!("{} · {}", clip.game_name, clip.formatted_size());
+    let details = line(&details, FontId::proportional(12.5), pal.text_secondary, text.width() - 23.0);
+    let details_at = Pos2::new(icon.right() + 6.0, icon.center().y - details.size().y * 0.5);
+    painter.galley(details_at, details, pal.text_secondary);
 
-        if ui
-            .add(
-                Button::new(RichText::new("Folder").size(11.0).color(pal.text_secondary))
-                    .fill(pal.bg_card_alt)
-                    .stroke(Stroke::new(1.0, pal.border_subtle))
-                    .corner_radius(CornerRadius::same(6)),
-            )
-            .clicked()
-        {
-            *action = Some(DashboardAction::OpenFolder(clip.folder.clone()));
-        }
+    let resp = ui
+        .interact(edit, Id::unique(("clip_card", &clip.id, "edit")), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Edit in FilmCraft");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Edit"));
+    let (fill, color) = if resp.hovered() {
+        (pal.accent_violet, Color32::WHITE)
+    } else {
+        (pal.bg_card_alt, pal.text_primary)
+    };
+    let rounding = CornerRadius {
+        se: CARD_ROUNDING,
+        ..CornerRadius::ZERO
+    };
+    ui.painter().rect_filled(edit, rounding, fill);
+    let label = ui.painter().layout_no_wrap("Edit".to_owned(), semibold(ui.ctx(), 14.0), color);
+    let left = edit.center().x - (label.size().x + 22.0) * 0.5;
+    let label_at = Pos2::new(left, edit.center().y - label.size().y * 0.5);
+    let pencil = Pos2::new(left + label.size().x + 15.0, edit.center().y);
+    ui.painter().galley(label_at, label, color);
+    draw_pencil(ui, pencil, color);
+    if resp.clicked() {
+        *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
+    }
+}
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let confirming = state.confirm_delete.as_deref() == Some(clip.id.as_str());
-            if confirming {
-                if ui
-                    .add(
-                        Button::new(RichText::new("Del").size(11.0).color(Color32::WHITE))
-                            .fill(pal.accent_crimson)
-                            .corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                {
-                    state.confirm_delete = None;
-                    *action = Some(DashboardAction::DeleteClip(clip.id.clone()));
-                }
-                if ui.small_button("No").clicked() {
-                    state.confirm_delete = None;
-                }
-            } else if ui
-                .add(
-                    Button::new(RichText::new("Delete").size(11.0).color(pal.text_muted))
-                        .fill(pal.bg_card_alt)
-                        .stroke(Stroke::new(1.0, pal.border_subtle))
-                        .corner_radius(CornerRadius::same(6)),
-                )
-                .clicked()
-            {
-                state.confirm_delete = Some(clip.id.clone());
-            }
-        });
-    });
+fn draw_pencil(ui: &Ui, center: Pos2, color: Color32) {
+    let at = |x: f32, y: f32| center + Vec2::new(x, y);
+    let outline = vec![at(-6.0, 6.0), at(-5.0, 2.0), at(3.0, -6.0), at(6.0, -3.0), at(-2.0, 5.0)];
+    ui.painter().add(Shape::closed_line(outline, Stroke::new(1.4, color)));
+    ui.painter().line_segment([at(1.0, -4.0), at(4.0, -1.0)], Stroke::new(1.4, color));
+}
+
+/// A colored tile with the game's initial, in a color of its own for each game.
+fn draw_game_icon(ui: &Ui, rect: Rect, game: &str, pal: ThemePalette) {
+    let colors = [
+        pal.accent_violet,
+        pal.accent_crimson,
+        pal.accent_green,
+        pal.accent_discord,
+        pal.accent_amber,
+        pal.accent_cyan,
+    ];
+    let sum: usize = game.bytes().map(|b| usize::from(b.to_ascii_lowercase())).sum();
+    ui.painter().rect_filled(rect, 4.0, colors[sum % colors.len()]);
+    let initial = game.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial.to_uppercase(),
+        semibold(ui.ctx(), 11.0),
+        Color32::WHITE,
+    );
 }
 
 fn show_empty_library_card(

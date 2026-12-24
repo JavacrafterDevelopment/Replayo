@@ -78,6 +78,9 @@ pub struct ClipEntry {
     pub filmstrip_path: PathBuf,
     pub fcproj_path: PathBuf,
     pub stems: Vec<AudioStemInfo>,
+    /// Size of the video file, read from disk when the clip is listed.
+    #[serde(skip)]
+    pub size_bytes: u64,
 }
 
 impl Default for ClipEntry {
@@ -99,11 +102,40 @@ impl Default for ClipEntry {
             filmstrip_path: PathBuf::new(),
             fcproj_path: PathBuf::new(),
             stems: Vec::new(),
+            size_bytes: 0,
         }
     }
 }
 
+/// Size of the file at `path`, or 0 when it cannot be read.
+pub fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 impl ClipEntry {
+    /// When the clip was made, in the PC's time zone.
+    pub fn created_local(&self) -> Option<DateTime<Local>> {
+        DateTime::parse_from_rfc3339(&self.created_utc)
+            .ok()
+            .map(|dt| dt.with_timezone(&Local))
+    }
+
+    /// The video's size as "31.3 MB".
+    pub fn formatted_size(&self) -> String {
+        const MB: f64 = 1024.0 * 1024.0;
+        let mb = self.size_bytes as f64 / MB;
+        if mb >= 1024.0 {
+            format!("{:.1} GB", mb / 1024.0)
+        } else {
+            format!("{mb:.1} MB")
+        }
+    }
+
+    /// Where the still picture shown on the clip's card is kept.
+    pub fn poster_path(&self) -> PathBuf {
+        self.filmstrip_path.with_extension("poster.jpg")
+    }
+
     pub fn formatted_duration(&self) -> String {
         let total_secs = self.duration_ms / 1000;
         let mins = total_secs / 60;
@@ -112,11 +144,9 @@ impl ClipEntry {
     }
 
     pub fn formatted_date(&self) -> String {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&self.created_utc) {
-            let local: DateTime<Local> = dt.with_timezone(&Local);
-            local.format("%b %d • %H:%M").to_string()
-        } else {
-            self.created_utc.clone()
+        match self.created_local() {
+            Some(local) => local.format("%b %d • %H:%M").to_string(),
+            None => self.created_utc.clone(),
         }
     }
 
@@ -237,12 +267,65 @@ impl ClipLibrary {
             if clip.filmstrip_path.exists() {
                 let _ = fs::remove_file(&clip.filmstrip_path);
             }
+            let _ = fs::remove_file(clip.poster_path());
         } else if clip.folder.exists() {
             fs::remove_dir_all(&clip.folder).map_err(|e| format!("failed to remove {}: {e}", clip.folder.display()))?;
         }
         self.clips.remove(pos);
         Ok(())
     }
+}
+
+/// Clips listed under one caption of the library grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipGroup<'a> {
+    /// The day ("June 18"), or the game when the grid is sorted by game.
+    pub title: String,
+    /// The game played that day; empty when `title` already names it.
+    pub detail: String,
+    pub clips: Vec<&'a ClipEntry>,
+}
+
+/// A headed part of the library grid: a month ("June 2026") of [`ClipGroup`]s, or a run without a
+/// heading for the sort orders that do not follow the calendar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipSection<'a> {
+    pub heading: Option<String>,
+    pub groups: Vec<ClipGroup<'a>>,
+}
+
+/// Splits `clips`, already in `sort` order, into the sections the library grid shows. A game's
+/// clips of one day stay together even when another game was played in between.
+pub fn group_clips<'a>(clips: &[&'a ClipEntry], sort: ClipSort) -> Vec<ClipSection<'a>> {
+    let mut sections: Vec<ClipSection<'a>> = Vec::new();
+    for &clip in clips {
+        let (heading, title, detail) = match sort {
+            ClipSort::Newest | ClipSort::Oldest => match clip.created_local() {
+                Some(at) => (
+                    Some(at.format("%B %Y").to_string()),
+                    at.format("%B %-d").to_string(),
+                    clip.game_name.clone(),
+                ),
+                None => (Some("Unknown date".to_owned()), clip.game_name.clone(), String::new()),
+            },
+            ClipSort::GameAsc => (None, clip.game_name.clone(), String::new()),
+            ClipSort::Longest => (None, String::new(), String::new()),
+        };
+        if sections.last().is_none_or(|s| s.heading != heading) {
+            sections.push(ClipSection { heading, groups: Vec::new() });
+        }
+        let Some(section) = sections.last_mut() else {
+            continue;
+        };
+        let known = section.groups.iter_mut().find(|g| {
+            g.title.eq_ignore_ascii_case(&title) && g.detail.eq_ignore_ascii_case(&detail)
+        });
+        match known {
+            Some(group) => group.clips.push(clip),
+            None => section.groups.push(ClipGroup { title, detail, clips: vec![clip] }),
+        }
+    }
+    sections
 }
 
 fn load_bundle_dir(dir: &Path) -> Option<ClipEntry> {
@@ -272,6 +355,7 @@ fn load_bundle_dir(dir: &Path) -> Option<ClipEntry> {
             }
         }
         if clip.video_path.exists() {
+            clip.size_bytes = file_size(&clip.video_path);
             return Some(clip);
         }
     }
@@ -289,7 +373,8 @@ fn is_standalone_video(path: &Path) -> bool {
 fn adopt_standalone_video(path: &Path) -> Option<ClipEntry> {
     let stem_name = path.file_stem()?.to_string_lossy().into_owned();
     let parent = path.parent()?.to_path_buf();
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
     let dt: DateTime<Utc> = modified.into();
     let filmstrip_path = parent.join(format!(".{stem_name}.filmstrip.bin"));
     let fcproj_path = parent.join(format!("{stem_name}.fcproj"));
@@ -310,6 +395,7 @@ fn adopt_standalone_video(path: &Path) -> Option<ClipEntry> {
         filmstrip_path,
         fcproj_path,
         stems: Vec::new(),
+        size_bytes: metadata.len(),
     })
 }
 
@@ -333,4 +419,97 @@ pub fn new_bundle_dir(root: &Path, game_name: &str, kind: ClipKind) -> PathBuf {
         idx += 1;
     }
     candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn clip(id: &str, game: &str, local: (i32, u32, u32, u32)) -> ClipEntry {
+        let (year, month, day, hour) = local;
+        let at = Local.with_ymd_and_hms(year, month, day, hour, 0, 0).unwrap();
+        ClipEntry {
+            id: id.into(),
+            game_name: game.into(),
+            created_utc: at.with_timezone(&Utc).to_rfc3339(),
+            ..ClipEntry::default()
+        }
+    }
+
+    fn ids(group: &ClipGroup<'_>) -> Vec<String> {
+        group.clips.iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[test]
+    fn newest_first_groups_by_month_then_day_and_game() {
+        let library = ClipLibrary {
+            root: PathBuf::new(),
+            clips: vec![
+                clip("a", "Battlefield 6", (2026, 6, 18, 21)),
+                clip("b", "VALORANT", (2026, 6, 18, 20)),
+                clip("c", "Battlefield 6", (2026, 6, 18, 19)),
+                clip("d", "Battlefield 6", (2026, 6, 2, 12)),
+                clip("e", "VALORANT", (2026, 5, 30, 12)),
+            ],
+        };
+        let shown = library.filtered(None, false, None, "", ClipSort::Newest);
+        let sections = group_clips(&shown, ClipSort::Newest);
+
+        assert_eq!(
+            sections.iter().map(|s| s.heading.as_deref()).collect::<Vec<_>>(),
+            [Some("June 2026"), Some("May 2026")]
+        );
+        let june = &sections[0].groups;
+        assert_eq!(june.len(), 3);
+        assert_eq!((june[0].title.as_str(), june[0].detail.as_str()), ("June 18", "Battlefield 6"));
+        assert_eq!(ids(&june[0]), ["a", "c"], "one game's clips of a day stay together");
+        assert_eq!(ids(&june[1]), ["b"]);
+        assert_eq!(june[2].title, "June 2");
+    }
+
+    #[test]
+    fn other_sort_orders_have_no_month_headings() {
+        let library = ClipLibrary {
+            root: PathBuf::new(),
+            clips: vec![
+                clip("a", "VALORANT", (2026, 6, 18, 21)),
+                clip("b", "Battlefield 6", (2026, 5, 1, 20)),
+            ],
+        };
+        let by_game = library.filtered(None, false, None, "", ClipSort::GameAsc);
+        let sections = group_clips(&by_game, ClipSort::GameAsc);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].heading, None);
+        assert_eq!(sections[0].groups[0].title, "Battlefield 6");
+
+        let longest = library.filtered(None, false, None, "", ClipSort::Longest);
+        let sections = group_clips(&longest, ClipSort::Longest);
+        assert_eq!(sections[0].groups.len(), 1);
+        assert!(sections[0].groups[0].title.is_empty());
+        assert!(group_clips(&[], ClipSort::Newest).is_empty());
+    }
+
+    #[test]
+    fn a_listed_clip_has_the_size_of_its_video_file() {
+        let dir = std::env::temp_dir().join(format!("replayo_library_size_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("clip_one");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("clip.mp4"), vec![0u8; 3 * 512 * 1024]).unwrap();
+        let saved = ClipEntry {
+            id: "one".into(),
+            folder: bundle.clone(),
+            video_path: bundle.join("clip.mp4"),
+            ..ClipEntry::default()
+        };
+        saved.save_metadata().unwrap();
+
+        let library = ClipLibrary::scan(dir.clone());
+        assert_eq!(library.clips.len(), 1);
+        assert_eq!(library.clips[0].size_bytes, 3 * 512 * 1024);
+        assert_eq!(library.clips[0].formatted_size(), "1.5 MB");
+        assert_eq!(library.clips[0].poster_path(), bundle.join("filmstrip.poster.jpg"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

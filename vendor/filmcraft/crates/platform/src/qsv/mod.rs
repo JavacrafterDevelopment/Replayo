@@ -14,9 +14,12 @@ use std::sync::OnceLock;
 use self::device::IntelGpu;
 pub use self::device::{INTEL_VENDOR_ID, IntelAdapterInfo};
 pub use self::session::{Codec, Profile};
+use crate::encoder_check::{Check, known};
 #[cfg(target_os = "windows")]
 use self::session::{Config, QsvSession};
 
+#[cfg(target_os = "windows")]
+static H264_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static HEVC_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static HEVC_HDR_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static AV1_AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -45,23 +48,44 @@ pub fn is_available() -> bool {
     hevc_available() || av1_available() || (cfg!(target_os = "windows") && has_device())
 }
 
+/// Whether an Intel GPU is present and its H.264 encoder opens.
+#[cfg(target_os = "windows")]
+pub fn h264_available() -> bool {
+    if let Some(answer) = known(Check::QsvH264) {
+        return answer;
+    }
+    *H264_AVAILABLE.get_or_init(|| probe_codec_session(Codec::H264, Profile::H264High, false))
+}
+
 /// Whether an Intel GPU is present and supports HEVC hardware export.
 pub fn hevc_available() -> bool {
+    if let Some(answer) = known(Check::QsvHevc) {
+        return answer;
+    }
     *HEVC_AVAILABLE.get_or_init(|| probe_codec_hevc(false))
 }
 
 /// Whether an Intel GPU is present and supports HEVC Main 10 (10-bit / HDR) hardware export.
 pub fn hevc_hdr_available() -> bool {
+    if let Some(answer) = known(Check::QsvHevcHdr) {
+        return answer;
+    }
     *HEVC_HDR_AVAILABLE.get_or_init(|| probe_codec_hevc(true))
 }
 
 /// Whether an Intel GPU is present and supports AV1 hardware export.
 pub fn av1_available() -> bool {
+    if let Some(answer) = known(Check::QsvAv1) {
+        return answer;
+    }
     *AV1_AVAILABLE.get_or_init(|| probe_codec_av1(false))
 }
 
 /// Whether an Intel GPU is present and supports AV1 Main 10 (10-bit / HDR) hardware export.
 pub fn av1_hdr_available() -> bool {
+    if let Some(answer) = known(Check::QsvAv1Hdr) {
+        return answer;
+    }
     *AV1_HDR_AVAILABLE.get_or_init(|| probe_codec_av1(true))
 }
 

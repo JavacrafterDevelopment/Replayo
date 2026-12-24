@@ -44,6 +44,7 @@ pub mod display_color;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod driver_order;
+pub mod encoder_check;
 #[cfg(target_os = "macos")]
 pub mod hardware_encode;
 pub mod hybrid;
@@ -132,11 +133,13 @@ pub fn register() -> Availability {
         filmcraft_export::register_hdr_probe(filmcraft_export::Format::Av1, nvenc::av1_hdr_available);
         filmcraft_export::register_cqp_probe(filmcraft_export::Format::H264, nvenc::available);
         filmcraft_export::register_cqp_probe(filmcraft_export::Format::Hevc, nvenc::hevc_available);
-        nvenc::warm_hevc_probe();
-        amf::warm_hevc_probe();
-        qsv::warm_hevc_probe();
-        nvenc::warm_av1_probe();
-        qsv::warm_av1_probe();
+        if encoder_check::known(encoder_check::Check::NvencHevc).is_none() {
+            nvenc::warm_hevc_probe();
+            amf::warm_hevc_probe();
+            qsv::warm_hevc_probe();
+            nvenc::warm_av1_probe();
+            qsv::warm_av1_probe();
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -144,9 +147,19 @@ pub fn register() -> Availability {
         // Registration prepends. Preserve the AMF/NVENC order and let QSV handle exports
         // that neither takes. AMF hands H.264 and H.265 off to NVENC on hybrid systems.
         ENCODERS.call_once(|| {
-            filmcraft_export::register_encoder(qsv::export::factory);
-            filmcraft_export::register_encoder(nvenc::export::factory);
-            filmcraft_export::register_encoder(amf::export::factory);
+            use encoder_check::{Check, ruled_out};
+            const QSV: [Option<Check>; 3] = [Some(Check::QsvH264), Some(Check::QsvHevc), Some(Check::QsvAv1)];
+            const NVENC: [Option<Check>; 3] = [Some(Check::NvencH264), Some(Check::NvencHevc), Some(Check::NvencAv1)];
+            const AMF: [Option<Check>; 3] = [Some(Check::AmfH264), Some(Check::AmfHevc), None];
+            filmcraft_export::register_encoder(|format, w, h, rate, s| {
+                if ruled_out(format, QSV) { None } else { qsv::export::factory(format, w, h, rate, s) }
+            });
+            filmcraft_export::register_encoder(|format, w, h, rate, s| {
+                if ruled_out(format, NVENC) { None } else { nvenc::export::factory(format, w, h, rate, s) }
+            });
+            filmcraft_export::register_encoder(|format, w, h, rate, s| {
+                if ruled_out(format, AMF) { None } else { amf::export::factory(format, w, h, rate, s) }
+            });
         });
         filmcraft_codecs::register_video_decoder(media_foundation_factory);
         filmcraft_codecs::hw::set_hw_backend("Media Foundation");

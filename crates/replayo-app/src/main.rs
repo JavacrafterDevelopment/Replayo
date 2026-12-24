@@ -5,14 +5,16 @@
 
 mod capture_studio;
 mod dashboard;
+mod editor_graphics;
 mod editor_view;
+mod encoder_check;
 mod filmcraft_audio;
 mod filmcraft_audio_in;
 mod filmcraft_host;
 mod settings_view;
 mod theme;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
 use craft::gpu::startup::{self, Mode};
+use craft::platform::logs::{AppLogger, Filter, LogNames};
 use eframe::egui_wgpu::WgpuSetup;
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
 use replayo_capture::audio_capture::{list_input_devices, prime_audio_host};
@@ -39,11 +42,9 @@ use serde_json::json;
 use crate::capture_studio::{CaptureStudioState, StudioAction, show_capture_studio};
 use crate::dashboard::{DashboardAction, DashboardState, show_dashboard};
 use crate::editor_view::{EditorAction, EditorHostState, load_clip_into_filmcraft, show_editor_view};
-use crate::filmcraft_host::{FilmcraftHost, limit_decoder_memory};
+use crate::filmcraft_host::{FilmcraftHost, Opened, limit_decoder_memory};
 use crate::settings_view::{SettingsAction, SettingsViewState, show_settings_view};
-use crate::theme::{
-    apply_theme_preference, format_duration, install_replayo_themes, palette, pill_badge,
-};
+use crate::theme::{apply_theme_preference, format_duration, install_replayo_themes, palette};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -121,20 +122,23 @@ struct ReplayoApp {
 }
 
 fn main() -> eframe::Result {
-    let logs_dir = app_data_dir().join("logs");
-    craft::platform::logs::crash::install("Replayo", APP_VERSION, Some(logs_dir));
-
     let args: Vec<String> = std::env::args().collect();
+    if encoder_check::run_child(&args) {
+        return Ok(());
+    }
+    let logs_dir = app_data_dir().join("logs");
+    craft::platform::logs::crash::install("Replayo", APP_VERSION, Some(logs_dir.clone()));
+
     let just_updated = args.iter().any(|a| a == "--updated");
     let _instance = match single_instance::claim(just_updated) {
         Launch::Start(guard) => guard,
         Launch::AlreadyRunning => return Ok(()),
     };
+    start_log(&logs_dir);
     cleanup_after_update();
     let forced_mode = parse_graphics_arg(&args);
 
     limit_decoder_memory();
-    register_gpu_frame_renderer();
     start_font_catalog();
 
     let settings = ReplayoSettings::load();
@@ -178,6 +182,28 @@ fn main() -> eframe::Result {
     ));
     show_startup_error_dialog(&err.to_string());
     Err(err)
+}
+
+/// What `replayo.log` holds unless `RUST_LOG` says otherwise. The app's own crate is `Replayo`.
+const LOG_FILTER: &str = "warn,Replayo*=info,replayo*=info,filmcraft*=info";
+
+/// Writes `replayo.log`, and keeps the logs of the last two runs. A crash inside a driver leaves no
+/// crash log, so the last lines here are what tells where it happened.
+fn start_log(logs_dir: &Path) {
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| LOG_FILTER.to_owned());
+    let logger: &'static AppLogger = Box::leak(Box::new(AppLogger::new(
+        LogNames::new("replayo"),
+        Filter::parse(&filter),
+        true,
+    )));
+    if log::set_logger(logger).is_err() {
+        return;
+    }
+    log::set_max_level(Filter::parse(&filter).max());
+    if let Err(err) = logger.attach_dir(logs_dir) {
+        log::warn!("No log file: {err}");
+    }
+    log::info!("Replayo {APP_VERSION}");
 }
 
 /// Indexes the bundled fonts while the window and graphics device are being created. The editor
@@ -322,6 +348,8 @@ fn create_replayo_app(
     );
 
     if let Some(rs) = &cc.wgpu_render_state {
+        let gpu = rs.adapter.get_info();
+        log::info!("Graphics: {} ({}, {})", gpu.name, gpu.backend, gpu.driver_info);
         // wgpu panics on an uncaptured device error by default.
         rs.device.on_uncaptured_error(Arc::new(|err: eframe::wgpu::Error| {
             log::error!("GPU error: {err}");
@@ -478,6 +506,7 @@ impl eframe::App for ReplayoApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme_preference(ctx, self.settings.theme);
         self.filmcraft.set_theme(self.settings.theme);
+        self.filmcraft.poll_graphics();
         if let Some(editor) = self.filmcraft.opened() {
             editor.embedded_logic(ctx);
         }
@@ -561,9 +590,7 @@ impl eframe::App for ReplayoApp {
     }
 
     fn on_exit(&mut self) {
-        if let Some(editor) = self.filmcraft.opened() {
-            editor.embedded_on_exit();
-        }
+        self.filmcraft.on_exit();
         let _ = self.settings.save();
     }
 }
@@ -611,7 +638,26 @@ impl ReplayoApp {
             ui.ctx().request_repaint();
             return;
         }
-        let editor = self.filmcraft.open(ui.ctx(), self.settings.theme);
+        if self.filmcraft.opened().is_none()
+            && self.filmcraft.open(ui.ctx(), &mut self.settings) == Opened::GraphicsTurnedOff
+        {
+            let _ = self.settings.save();
+            self.toast = Some(ToastNotice {
+                message: "Replayo closed last time while FilmCraft was starting your graphics \
+                          card, so FilmCraft now runs without it. You can turn it back on in \
+                          Settings."
+                    .to_owned(),
+                clip_to_open: None,
+                expires_at: Instant::now() + Duration::from_secs(20),
+                is_error: true,
+            });
+        }
+        if self.clip_to_edit.is_some() {
+            self.filmcraft.watch_clip_start();
+        }
+        let Some(editor) = self.filmcraft.opened() else {
+            return;
+        };
         if let Some(clip) = self.clip_to_edit.take()
             && let Err(err) = load_clip_into_filmcraft(editor, &mut self.editor_state, clip)
         {
@@ -875,53 +921,7 @@ impl ReplayoApp {
             });
         });
 
-        ui.add_space(12.0);
-        // Live Game / Buffer pill card
-        Frame::new()
-            .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0, pal.border_subtle))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                let (state_lbl, col) = match status.mode {
-                    CaptureMode::PlainRecording => ("RECORDING", pal.accent_crimson),
-                    CaptureMode::ReplayBuffering => ("BUFFERING", pal.accent_green),
-                    CaptureMode::Idle => ("PAUSED", pal.accent_amber),
-                };
-                pill_badge(ui, state_lbl, col);
-                ui.add_space(4.0);
-                let game_lbl = status
-                    .target_override
-                    .as_ref()
-                    .map(|o| {
-                        if o.title.trim().is_empty() {
-                            o.exe_name.as_str()
-                        } else {
-                            o.title.as_str()
-                        }
-                    })
-                    .or_else(|| status.detected_game.as_ref().map(|g| g.name.as_str()))
-                    .unwrap_or("Desktop Target");
-                ui.label(
-                    RichText::new(game_lbl)
-                        .size(12.5)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                let sub = match status.mode {
-                    CaptureMode::PlainRecording => {
-                        format!("Elapsed {}", format_duration(status.recording_secs))
-                    }
-                    CaptureMode::ReplayBuffering => format!(
-                        "{:.0}s / {}s ring",
-                        status.buffer_secs, status.target_buffer_secs
-                    ),
-                    CaptureMode::Idle => "Buffer paused".to_owned(),
-                };
-                ui.label(RichText::new(sub).size(11.0).color(pal.text_muted));
-            });
-
-        ui.add_space(14.0);
+        ui.add_space(16.0);
         for (tab, label) in [
             (AppTab::Dashboard, "Clips & Library"),
             (AppTab::Studio, "Capture Studio"),
@@ -1020,7 +1020,11 @@ impl ReplayoApp {
             };
             let rec_btn = Button::new(
                 RichText::new(if is_rec {
-                    format!("Stop Rec ({})", self.settings.capture.record_hotkey)
+                    format!(
+                        "Stop Rec {} ({})",
+                        format_duration(status.recording_secs),
+                        self.settings.capture.record_hotkey
+                    )
                 } else {
                     format!("Record ({})", self.settings.capture.record_hotkey)
                 })
@@ -1081,13 +1085,16 @@ impl ReplayoApp {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(msg).strong().color(if is_err {
-                        pal.accent_amber
-                    } else {
-                        pal.text_primary
-                    }));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::Sides::new().shrink_left().wrap().show(
+                    ui,
+                    |ui| {
+                        ui.label(RichText::new(msg).strong().color(if is_err {
+                            pal.accent_amber
+                        } else {
+                            pal.text_primary
+                        }))
+                    },
+                    |ui| {
                         if ui.small_button("Dismiss").clicked() {
                             dismiss = true;
                         }
@@ -1105,8 +1112,8 @@ impl ReplayoApp {
                         {
                             open_clip = Some(c);
                         }
-                    });
-                });
+                    },
+                );
             });
         ui.add_space(8.0);
 
@@ -1127,7 +1134,6 @@ impl ReplayoApp {
         match action {
             DashboardAction::OpenInFilmcraft(clip) => self.open_clip_in_editor(*clip),
             DashboardAction::SaveClipNow => self.capture.trigger_save_clip(),
-            DashboardAction::ToggleRecording => self.capture.toggle_recording(),
             DashboardAction::OpenCaptureStudio => {
                 self.studio_state.visible_windows = self.capture.list_windows();
                 self.tab = AppTab::Studio;

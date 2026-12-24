@@ -1,32 +1,60 @@
 use super::{FilmcraftApp, FrameKey, GpuState, frames, gpu_compositor_unsupported, plan_side};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A GPU compositor that is ready to be given to the editor ([`FilmcraftApp::install_gpu`]).
+pub struct PreparedGpu {
+    render_state: eframe::egui_wgpu::RenderState,
+    compositor: filmcraft_gpu::GpuCompositor,
+    broken: Arc<AtomicBool>,
+}
+
+/// Why there is no GPU compositor.
+pub enum GpuUnavailable {
+    /// The adapter does not suit it (why).
+    Unsupported(String),
+    /// It could not be created.
+    Failed,
+}
+
+/// Build the GPU compositor on the eframe wgpu device. Compiling its shaders can take the graphics
+/// driver many seconds and a deep stack, so a host with a window on screen calls this on a thread
+/// of its own, with a stack of several megabytes.
+pub fn prepare_gpu(rs: eframe::egui_wgpu::RenderState) -> Result<PreparedGpu, GpuUnavailable> {
+    if let Some(why) = gpu_compositor_unsupported(&rs.adapter) {
+        return Err(GpuUnavailable::Unsupported(why));
+    }
+    // wgpu's default reaction to a validation or internal error, or a lost device, is to panic,
+    // which closed the app (or left the monitors blank) on GPUs the compositor doesn't suit. Log
+    // instead and fall back to the CPU compositor. The effect stage captures its own errors, so
+    // a failure there only sends effects to the CPU.
+    let broken = Arc::new(AtomicBool::new(false));
+    let flag = broken.clone();
+    rs.device.on_uncaptured_error(Arc::new(move |e: eframe::wgpu::Error| {
+        log::error!("GPU error, switching to the CPU compositor: {e}");
+        flag.store(true, Ordering::Relaxed);
+    }));
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filmcraft_gpu::GpuCompositor::new(&rs.device, &rs.queue)));
+    match made {
+        Ok(compositor) if !broken.load(Ordering::Relaxed) => Ok(PreparedGpu { render_state: rs, compositor, broken }),
+        _ => Err(GpuUnavailable::Failed),
+    }
+}
 
 impl FilmcraftApp {
-    /// Enable the GPU compositor on the eframe wgpu device.
+    /// Enable the GPU compositor on the eframe wgpu device, building it on this thread.
     pub fn set_wgpu(&mut self, rs: eframe::egui_wgpu::RenderState) {
-        if let Some(why) = gpu_compositor_unsupported(&rs.adapter) {
-            log::warn!("GPU compositor disabled ({why}); compositing on the CPU");
-            // Say so instead of letting the preview quietly crawl: "GPU 0 %, CPU 100 %" with no
-            // explanation read like a renderer bug when the machine simply has no GPU access.
-            self.ui.status = format!("{} ({why})", tl!("GPU acceleration is unavailable; preview renders on the CPU"));
-            return;
-        }
-        // wgpu's default reaction to a validation or internal error, or a lost device, is to panic,
-        // which closed the app (or left the monitors blank) on GPUs the compositor doesn't suit. Log
-        // instead and fall back to the CPU compositor. The effect stage captures its own errors, so
-        // a failure there only sends effects to the CPU.
-        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = broken.clone();
-        rs.device.on_uncaptured_error(std::sync::Arc::new(move |e: eframe::wgpu::Error| {
-            log::error!("GPU error, switching to the CPU compositor: {e}");
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }));
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filmcraft_gpu::GpuCompositor::new(&rs.device, &rs.queue)));
-        match made {
-            Ok(compositor) if !broken.load(std::sync::atomic::Ordering::Relaxed) => {
-                let max_texture = rs.device.limits().max_texture_dimension_2d;
+        self.install_gpu(prepare_gpu(rs));
+    }
+
+    /// Use a compositor from [`prepare_gpu`]. The monitors composite on the CPU until this is called.
+    pub fn install_gpu(&mut self, prepared: Result<PreparedGpu, GpuUnavailable>) {
+        match prepared {
+            Ok(PreparedGpu { render_state, compositor, broken }) => {
+                let max_texture = render_state.device.limits().max_texture_dimension_2d;
                 self.frames.set_raw_16bit(compositor.uploads_raw_16bit());
                 self.gpu = Some(GpuState {
-                    render_state: rs,
+                    render_state,
                     compositor,
                     texture: None,
                     last_key: None,
@@ -37,7 +65,13 @@ impl FilmcraftApp {
                     resident_nv12: None,
                 });
             }
-            _ => log::error!("GPU compositor failed to initialise; compositing on the CPU"),
+            Err(GpuUnavailable::Unsupported(why)) => {
+                log::warn!("GPU compositor disabled ({why}); compositing on the CPU");
+                // Say so instead of letting the preview quietly crawl: "GPU 0 %, CPU 100 %" with no
+                // explanation read like a renderer bug when the machine simply has no GPU access.
+                self.ui.status = format!("{} ({why})", tl!("GPU acceleration is unavailable; preview renders on the CPU"));
+            }
+            Err(GpuUnavailable::Failed) => log::error!("GPU compositor failed to initialise; compositing on the CPU"),
         }
     }
 

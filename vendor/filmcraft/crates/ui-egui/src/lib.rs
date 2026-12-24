@@ -104,6 +104,7 @@ mod audio;
 mod gpu;
 mod hooks;
 
+pub use app::{GpuUnavailable, PreparedGpu, prepare_gpu};
 use audio::shuttle_mix_rate;
 pub use audio::{AUDIO_RETRY_S, AUDIO_STALL_S, playback_mix};
 pub use gpu::gpu_compositor_unsupported;
