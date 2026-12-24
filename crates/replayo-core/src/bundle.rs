@@ -1,4 +1,6 @@
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -19,6 +21,7 @@ use crate::library::{AudioStemKind, ClipEntry, VIDEO_TRACK_NAME};
 /// The numbers follow the tracks, so a clip without voice chat has its microphone on A3.
 pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -> Result<(), String> {
     if clip.fcproj_path.exists() {
+        log::info!("Opening the clip's project {}", clip.fcproj_path.display());
         session
             .execute(
                 "file.open",
@@ -32,6 +35,7 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
         return Ok(());
     }
 
+    log::info!("Making a project for {}", clip.video_path.display());
     session
         .execute(
             "file.newProject",
@@ -46,10 +50,9 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
 
     let mut imported_stems = Vec::new();
     for stem in &clip.stems {
-        if stem.path.exists()
-            && let Ok(item_id) = import_single_file(session, &stem.path.to_string_lossy())
-        {
-            imported_stems.push((stem.kind, item_id));
+        match import_single_file(session, &stem.path.to_string_lossy()) {
+            Ok(item_id) => imported_stems.push((stem.kind, item_id)),
+            Err(err) => log::warn!("The clip opens without its {} track: {err}", stem.kind.display_name()),
         }
     }
 
@@ -159,8 +162,9 @@ pub fn open_clip_in_filmcraft_session(session: &mut Session, clip: &ClipEntry) -
             "path": clip.fcproj_path.to_string_lossy(),
         }),
     );
-    if save_res.is_ok() {
-        session.saved_revision = session.revision;
+    match save_res {
+        Ok(_) => session.saved_revision = session.revision,
+        Err(err) => log::warn!("The clip's project was not saved to {}: {err}", clip.fcproj_path.display()),
     }
     Ok(())
 }
@@ -214,6 +218,10 @@ fn stem_label(kind: AudioStemKind) -> Label {
 }
 
 fn import_single_file(session: &mut Session, path: &str) -> Result<filmcraft_project::ItemId, String> {
+    let started = Instant::now();
+    if !Path::new(path).exists() {
+        return Err(format!("{path} is missing"));
+    }
     let val = session
         .execute("file.import", json!({ "paths": [path] }))
         .map_err(|e| format!("failed to import {path}: {e}"))?;
@@ -233,6 +241,7 @@ fn import_single_file(session: &mut Session, path: &str) -> Result<filmcraft_pro
                 .unwrap_or("FilmCraft returned no item id");
             format!("failed to import {path}: {reason}")
         })?;
+    log::debug!("Imported {path} in {} ms", started.elapsed().as_millis());
     Ok(id)
 }
 

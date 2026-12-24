@@ -98,6 +98,7 @@ mod win {
         let mut wait_ms = 0;
         while !mutex.acquire(wait_ms) {
             if !after_update && show_running() {
+                log::info!("Replayo is open already; showing its window");
                 return Launch::AlreadyRunning;
             }
             if began.elapsed() >= give_up_after {
@@ -106,6 +107,7 @@ mod win {
             }
             wait_ms = POLL_MS;
         }
+        log::debug!("This is the only Replayo, after waiting {} ms", began.elapsed().as_millis());
         start(Some(mutex))
     }
 

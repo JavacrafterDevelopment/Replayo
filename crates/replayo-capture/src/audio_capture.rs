@@ -10,6 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use replayo_core::wav::SAMPLE_RATE;
 
 use crate::audio_timeline::{AudioChunk, StemClock, StreamResampler, clock_frames};
+use crate::stats::Repeating;
 
 /// Live normalized RMS/peak audio levels (`0.0..=1.0`) for all 4 stems.
 #[derive(Debug, Default)]
@@ -146,11 +147,7 @@ pub fn list_input_devices() -> Vec<String> {
         };
         let mut names = Vec::new();
         for dev in devices {
-            if let Ok(desc) = dev.description() {
-                names.push(desc.name().to_owned());
-            } else {
-                names.push(dev.to_string());
-            }
+            names.push(device_name(&dev));
         }
         names
     }))
@@ -166,15 +163,47 @@ pub fn list_output_devices() -> Vec<String> {
         };
         let mut names = Vec::new();
         for dev in devices {
-            if let Ok(desc) = dev.description() {
-                names.push(desc.name().to_owned());
-            } else {
-                names.push(dev.to_string());
-            }
+            names.push(device_name(&dev));
         }
         names
     }))
     .unwrap_or_default()
+}
+
+/// Logs the sound devices, and which of them Windows uses when nothing else is chosen.
+pub fn log_audio_devices() {
+    let default = std::panic::catch_unwind(|| {
+        let host = cpal::default_host();
+        let describe = |device: Option<cpal::Device>, format: fn(&cpal::Device) -> Option<cpal::SupportedStreamConfig>| {
+            device.map_or_else(
+                || "none".to_owned(),
+                |d| match format(&d) {
+                    Some(f) => format!("{} ({})", device_name(&d), describe_format(&f)),
+                    None => format!("{} (format unknown)", device_name(&d)),
+                },
+            )
+        };
+        (
+            describe(host.default_output_device(), |d| d.default_output_config().ok()),
+            describe(host.default_input_device(), |d| d.default_input_config().ok()),
+        )
+    });
+    match default {
+        Ok((output, input)) => {
+            log::info!("Default sound output: {output}");
+            log::info!("Default microphone: {input}");
+        }
+        Err(_) => log::error!("The sound devices could not be asked"),
+    }
+    log::info!("Sound outputs: {}", list_output_devices().join("; "));
+}
+
+fn device_name(device: &cpal::Device) -> String {
+    device.description().map_or_else(|_| device.to_string(), |d| d.name().to_owned())
+}
+
+fn describe_format(format: &cpal::SupportedStreamConfig) -> String {
+    format!("{} Hz, {} channels, {:?}", format.sample_rate(), format.channels(), format.sample_format())
 }
 
 fn select_input_device(preferred: Option<&str>) -> Option<cpal::Device> {
@@ -183,15 +212,11 @@ fn select_input_device(preferred: Option<&str>) -> Option<cpal::Device> {
         && let Ok(devices) = host.input_devices()
     {
         for dev in devices {
-            let name = dev
-                .description()
-                .ok()
-                .map(|d| d.name().to_owned())
-                .unwrap_or_else(|| dev.to_string());
-            if name.eq_ignore_ascii_case(wanted) {
+            if device_name(&dev).eq_ignore_ascii_case(wanted) {
                 return Some(dev);
             }
         }
+        log::warn!("The chosen microphone {wanted} is not there; using the default one");
     }
     host.default_input_device()
 }
@@ -246,9 +271,12 @@ fn run_mic_capture(
     runtime: AudioRuntimeContext,
 ) {
     let meters = Arc::clone(&runtime.meters);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         run_mic_capture_inner(stop, preferred, runtime);
     }));
+    if ended.is_err() {
+        log::error!("The microphone thread crashed; the microphone is not recorded");
+    }
     meters.clear_peak(3);
 }
 
@@ -258,19 +286,28 @@ fn run_mic_capture_inner(
     runtime: AudioRuntimeContext,
 ) {
     let Some(device) = select_input_device(preferred.as_deref()) else {
+        log::warn!("There is no microphone, so its track stays silent");
         runtime.meters.clear_peak(3);
         return;
     };
+    let name = device_name(&device);
     let Some(supported) = pick_input_config(&device) else {
+        log::warn!("The microphone {name} has no usable format, so its track stays silent");
         runtime.meters.clear_peak(3);
         return;
     };
 
+    log::info!("Opening the microphone {name}: {}", describe_format(&supported));
     let format = supported.sample_format();
     let cfg: cpal::StreamConfig = supported.into();
     let channels = cfg.channels as usize;
     let src_rate = cfg.sample_rate;
-    let err_fn = |err| log::warn!("microphone stream error: {err}");
+    let mut trouble = Repeating::default();
+    let err_fn = move |err: cpal::Error| {
+        if let Some(err) = trouble.problem(&err.to_string()) {
+            log::warn!("Microphone problem: {err}");
+        }
+    };
     let stem = Arc::new(Mutex::new(MicStem {
         channels,
         resampler: StreamResampler::new(src_rate, SAMPLE_RATE),
@@ -314,22 +351,25 @@ fn run_mic_capture_inner(
         }
     };
 
-    let Ok(stream) = stream else {
-        log::warn!("failed to open microphone capture stream");
-        runtime.meters.clear_peak(3);
-        return;
+    let started = stream
+        .map_err(|e| e.to_string())
+        .and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string()));
+    let stream = match started {
+        Ok(stream) => stream,
+        Err(err) => {
+            log::error!("The microphone {name} could not be opened: {err}");
+            runtime.meters.clear_peak(3);
+            return;
+        }
     };
-
-    if stream.play().is_err() {
-        runtime.meters.clear_peak(3);
-        return;
-    }
+    log::info!("The microphone is recorded");
 
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(25));
     }
     runtime.meters.clear_peak(3);
     drop(stream);
+    log::info!("The microphone is closed");
 }
 
 #[cfg(windows)]
@@ -341,12 +381,13 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use replayo_core::wav::SAMPLE_RATE;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
         AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
         AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
@@ -370,13 +411,14 @@ mod win {
 
     use super::{AudioCaptureTarget, AudioRuntimeContext};
     use crate::audio_timeline::{StemClock, StreamResampler, clock_frames};
+    use crate::stats::{Repeating, STEMS, stats};
     use crate::thread_priority;
 
     /// How much sound Windows keeps for a capture thread that a busy game holds up: one second, in
     /// 100 ns units. Whatever does not fit is lost, which is heard as a click or a skip.
     const DEVICE_BUFFER: i64 = 10_000_000;
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum StemMode {
         IncludePid { stem_idx: usize, pid: u32 },
         OtherExclude { exclude_pid: Option<u32> },
@@ -444,11 +486,12 @@ mod win {
     ) {
         let stop_flag = Arc::clone(stop);
         let rt = runtime.clone();
-        if let Ok(handle) = thread::Builder::new()
+        match thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || run_wasapi_stem(mode, stop_flag, rt))
         {
-            threads.push(handle);
+            Ok(handle) => threads.push(handle),
+            Err(err) => log::error!("Sound capture {name} not started: {err}"),
         }
     }
 
@@ -717,19 +760,17 @@ mod win {
             StemMode::DefaultEndpointLoopback { stem_idx } => stem_idx,
         };
         let meters = Arc::clone(&runtime.meters);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _com = ComScope::enter();
             let _priority = thread_priority::audio();
             let mut clock = StemClock::default();
-            let mut last_error = String::new();
+            let mut trouble = Repeating::default();
             // The device goes away when headphones are unplugged or the default device changes.
             while !stop.load(Ordering::Relaxed) {
                 if let Err(err) = capture_stem(mode, stem_idx, &stop, &runtime, &mut clock) {
-                    let err = err.to_string();
                     // Without a sound device this repeats every second.
-                    if err != last_error {
-                        log::warn!("Audio capture of track {} stopped: {err}", stem_idx + 1);
-                        last_error = err;
+                    if let Some(err) = trouble.problem(&err) {
+                        log::warn!("Sound track \"{}\" stopped: {err}", STEMS[stem_idx]);
                     }
                 }
                 runtime.meters.clear_peak(stem_idx);
@@ -740,6 +781,9 @@ mod win {
                 }
             }
         }));
+        if ended.is_err() {
+            log::error!("Sound track \"{}\" crashed", STEMS[stem_idx]);
+        }
         meters.clear_peak(stem_idx);
     }
 
@@ -751,6 +795,8 @@ mod win {
         runtime: &AudioRuntimeContext,
         clock: &mut StemClock,
     ) -> Result<(), String> {
+        let started = Instant::now();
+        log::debug!("Opening sound track \"{}\": {mode:?}", STEMS[stem_idx]);
         let (client, src_rate, channels) = open_stem_client(mode)?;
         if channels == 0 {
             return Err("the device has no channels".to_owned());
@@ -761,11 +807,24 @@ mod win {
         // SAFETY: Starting valid initialized capture client.
         unsafe { client.Start() }.map_err(|e| format!("Start: {e}"))?;
 
+        log::info!(
+            "Sound track \"{}\" is open: {src_rate} Hz, {channels} channels, after {} ms",
+            STEMS[stem_idx],
+            started.elapsed().as_millis()
+        );
+
         let mut resampler = StreamResampler::new(src_rate, SAMPLE_RATE);
         let mut result = Ok(());
+        let mut begun = false;
         while !stop.load(Ordering::Relaxed) {
             let mut batch = Vec::new();
-            result = drain_packets(&capture, channels, &mut batch);
+            let drained = drain_packets(&capture, channels, &mut batch);
+            // The first sound always counts as following a gap.
+            if begun && drained == Ok(true) {
+                stats().sound_lost(stem_idx);
+            }
+            begun |= !batch.is_empty();
+            result = drained.map(|_| ());
             let now = clock_frames(runtime.clock_start);
             let stereo = resampler.process(batch);
             if !stereo.is_empty() {
@@ -782,21 +841,24 @@ mod win {
         unsafe {
             let _ = client.Stop();
         }
+        log::debug!("Sound track \"{}\" is closed", STEMS[stem_idx]);
         result
     }
 
-    /// Appends everything the device holds to `out` as interleaved stereo.
+    /// Appends everything the device holds to `out` as interleaved stereo. Returns whether Windows
+    /// had to throw sound away before it.
     fn drain_packets(
         capture: &IAudioCaptureClient,
         channels: usize,
         out: &mut Vec<f32>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut lost = false;
         loop {
             // SAFETY: Polling packet size on valid `IAudioCaptureClient`.
             let waiting = unsafe { capture.GetNextPacketSize() }
                 .map_err(|e| format!("GetNextPacketSize: {e}"))?;
             if waiting == 0 {
-                return Ok(());
+                return Ok(lost);
             }
             let mut data_ptr: *mut u8 = ptr::null_mut();
             let mut num_frames = 0u32;
@@ -804,6 +866,7 @@ mod win {
             // SAFETY: Output pointers are valid; `data_ptr` lives until `ReleaseBuffer`.
             unsafe { capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) }
                 .map_err(|e| format!("GetBuffer: {e}"))?;
+            lost |= flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             let frames = num_frames as usize;
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
                 out.resize(out.len() + frames * 2, 0.0);

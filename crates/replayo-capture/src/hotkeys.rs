@@ -20,6 +20,16 @@ pub enum HotkeyAction {
     ToggleMicMute,
 }
 
+impl HotkeyAction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SaveClip => "save a clip",
+            Self::ToggleRecording => "start or stop recording",
+            Self::ToggleMicMute => "mute the microphone",
+        }
+    }
+}
+
 const ACTIONS: [HotkeyAction; 3] = [
     HotkeyAction::SaveClip,
     HotkeyAction::ToggleRecording,
@@ -294,6 +304,14 @@ impl Engine {
         let bindings =
             [&config.clip, &config.record, &config.mic_mute].map(|spec| Shortcut::parse(spec));
         if bindings != self.bindings {
+            for ((action, binding), spec) in
+                ACTIONS.iter().zip(&bindings).zip([&config.clip, &config.record, &config.mic_mute])
+            {
+                match binding {
+                    Some(shortcut) => log::info!("Hotkey to {}: {}", action.name(), shortcut.name()),
+                    None => log::warn!("No hotkey to {}: \"{spec}\" is not usable", action.name()),
+                }
+            }
             self.bindings = bindings;
             self.generation += 1;
         }
@@ -304,6 +322,7 @@ impl Engine {
     }
 
     fn start_recorder(&mut self) {
+        log::info!("Waiting for a new hotkey to be pressed");
         self.held.clear();
         self.recorded.clear();
         self.recorder = HotkeyRecorder::Listening(String::new());
@@ -311,6 +330,10 @@ impl Engine {
     }
 
     fn end_recorder(&mut self, result: HotkeyRecorder, now: Instant) {
+        match &result {
+            HotkeyRecorder::Recorded(name) => log::info!("New hotkey: {name}"),
+            _ => log::info!("No new hotkey was chosen"),
+        }
         self.recorder = result;
         self.held.clear();
         self.quiet_until = Some(now + Self::QUIET);
@@ -350,10 +373,13 @@ impl Engine {
         let missed: Vec<Key> =
             shortcut.0.iter().copied().filter(|&k| k != key && !is_down(k)).collect();
         if missed.is_empty() {
-            if !other_shortcut(shortcut) {
-                self.fire(index, now);
+            if other_shortcut(shortcut) {
+                log::info!("Hotkey {} ignored: Alt or Win is held too", shortcut.name());
+            } else {
+                self.fire(index, now, "raw input");
             }
         } else {
+            log::info!("Hotkey {} ignored: not all of its keys are held", shortcut.name());
             self.held.retain(|(k, _)| !missed.contains(k));
         }
     }
@@ -385,13 +411,22 @@ impl Engine {
         self.recorder = HotkeyRecorder::Listening(Shortcut::from_pressed(&self.recorded).name());
     }
 
-    fn fire(&mut self, index: usize, now: Instant) {
+    /// `source` is the channel that reported the hotkey.
+    fn fire(&mut self, index: usize, now: Instant, source: &str) {
         let quiet = self.is_recording() || self.quiet_until.is_some_and(|until| now < until);
         let same_press =
             self.fired[index].is_some_and(|at| now.duration_since(at) < Self::SAME_PRESS);
-        if !quiet && !same_press {
+        let name = ACTIONS[index].name();
+        if quiet {
+            log::info!("Hotkey to {name} ignored: a new hotkey is or was just being chosen");
+        } else if same_press {
+            log::debug!("Hotkey to {name} also arrived through {source}");
+        } else {
+            log::info!("Hotkey to {name} pressed ({source})");
             self.fired[index] = Some(now);
-            let _ = self.tx.send(ACTIONS[index]);
+            if self.tx.send(ACTIONS[index]).is_err() {
+                log::error!("Nobody listens to the hotkeys any more");
+            }
         }
     }
 
@@ -491,7 +526,7 @@ mod win {
     };
     use windows::core::w;
 
-    use super::{ALT, CONSUMER, CTRL, Engine, FN, Key, SHIFT, WIN, consumer_key, lock};
+    use super::{ACTIONS, ALT, CONSUMER, CTRL, Engine, FN, Key, SHIFT, WIN, consumer_key, lock};
 
     /// Usage pages and usages: keyboards, and the media and brightness keys of any device.
     const DEVICES: [(u16, u16); 2] = [(0x01, 0x06), (0x0C, 0x01)];
@@ -543,7 +578,7 @@ mod win {
                 match msg.message {
                     WM_HOTKEY => {
                         if let Some(index) = msg.wParam.0.checked_sub(1).filter(|&i| i < 3) {
-                            lock(&engine).fire(index, Instant::now());
+                            lock(&engine).fire(index, Instant::now(), "RegisterHotKey");
                         }
                     }
                     WM_INPUT => listener.raw_input(&engine, HRAWINPUT(msg.lParam.0 as *mut c_void)),
@@ -584,8 +619,9 @@ mod win {
                 hwndTarget: window,
             };
             // SAFETY: `device` is fully initialized and `window` belongs to this thread.
-            if let Err(err) = unsafe { RegisterRawInputDevices(&[device], SIZE) } {
-                log::warn!("Raw input {page:#x}/{usage:#x} is not available: {err}");
+            match unsafe { RegisterRawInputDevices(&[device], SIZE) } {
+                Ok(()) => log::debug!("Listening to raw input {page:#x}/{usage:#x}"),
+                Err(err) => log::warn!("Raw input {page:#x}/{usage:#x} is not available: {err}"),
             }
         }
     }
@@ -611,6 +647,7 @@ mod win {
             let wanted = lock(engine).to_register();
             for (i, entry) in wanted.iter().enumerate() {
                 let Some((shortcut, key)) = entry else {
+                    log::debug!("The hotkey to {} is left to raw input", ACTIONS[i].name());
                     continue;
                 };
                 let modifiers = [(CTRL, MOD_CONTROL), (ALT, MOD_ALT), (SHIFT, MOD_SHIFT), (WIN, MOD_WIN)]
@@ -619,7 +656,10 @@ mod win {
                     .fold(MOD_NOREPEAT, |all: HOT_KEY_MODIFIERS, (_, m)| all | m);
                 // SAFETY: Registers a hotkey for this thread, under an id only it uses.
                 match unsafe { RegisterHotKey(None, i as i32 + 1, modifiers, u32::from(*key)) } {
-                    Ok(()) => self.registered[i] = true,
+                    Ok(()) => {
+                        log::debug!("Windows reserved the hotkey {} for Replayo", shortcut.name());
+                        self.registered[i] = true;
+                    }
                     // Raw input still sees it, so it works, but the other program reacts as well.
                     Err(err) => log::warn!(
                         "Another program has the hotkey {} too: {err}",

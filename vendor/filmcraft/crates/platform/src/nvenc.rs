@@ -179,7 +179,7 @@ pub fn available() -> bool {
         return answer;
     }
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| Session::open().is_ok())
+    *AVAILABLE.get_or_init(|| Session::open().map_err(|why| log::info!("no hardware H.264 encoder: {why}")).is_ok())
 }
 
 /// How long a failed probe is remembered before it is tried again.
@@ -500,6 +500,7 @@ impl Nvenc {
         };
         let mut session = Session::open()?;
         let caps = session.caps(codec)?;
+        log::info!("NVENC {codec:?} on this graphics card: {caps:?}");
         check_caps(&caps, cfg)?;
         if w < caps.min_size.0 || h < caps.min_size.1 || w > caps.max_size.0 || h > caps.max_size.1 {
             return Err(format!("{w}x{h} is outside NVENC's {}x{} - {}x{}", caps.min_size.0, caps.min_size.1, caps.max_size.0, caps.max_size.1));
@@ -555,8 +556,11 @@ impl Nvenc {
         } else {
             RING
         };
+        log::info!("NVENC: starting the encoder, {params:?}, {ring} buffers");
         session.initialize(&params, ring)?;
+        log::debug!("NVENC: the encoder has started; asking for its parameter sets");
         let params = session.sequence_params()?;
+        log::debug!("NVENC: ready, {} bytes of parameter sets", params.len());
         let (vps, sps, pps, hvcc, av1c) = match codec {
             Codec::H264 => {
                 let (sps, pps) = split_parameter_sets(&params)?;

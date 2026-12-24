@@ -66,6 +66,7 @@ pub enum Next {
 }
 
 pub fn prepare(reason: Reason, settings: &mut ReplayoSettings) -> Next {
+    log::info!("Start: {reason:?}");
     let shown = Instant::now();
     let splash = Splash::open(APP_VERSION);
     set_installed_version(APP_VERSION);
@@ -91,6 +92,8 @@ pub fn prepare(reason: Reason, settings: &mut ReplayoSettings) -> Next {
             }
         }
         thread::sleep(SHOWN_AT_LEAST.saturating_sub(shown.elapsed()));
+    } else {
+        log::info!("Not looking for an update at this start");
     }
     splash.show(Stage::Starting);
     Next::Open(splash, problem)
@@ -130,7 +133,7 @@ fn install(
 pub fn restart(arg: &str) -> Result<(), String> {
     std::env::current_exe()
         .and_then(|exe| Command::new(exe).arg(arg).spawn())
-        .map(|_| ())
+        .map(|child| log::info!("Started Replayo again as process {} with {arg}", child.id()))
         .map_err(|e| format!("Replayo could not start again: {e}"))
 }
 
@@ -138,6 +141,7 @@ pub fn restart(arg: &str) -> Result<(), String> {
 fn remove_old_copy(splash: &Splash, settings: &mut ReplayoSettings) -> Option<String> {
     let old = OldInstall::find()?;
     if settings.old_copy_kept_in.as_deref() == Some(APP_VERSION) {
+        log::info!("The user keeps the old copy");
         return None;
     }
     splash.show(Stage::RemovingOldCopy);

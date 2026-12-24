@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
 use replayo_core::filmstrip::{DEFAULT_FRAME_COUNT, write_filmstrip_from_rgba_samples};
@@ -110,8 +111,8 @@ impl ReplayRingBuffer {
     }
 
     /// Bytes of encoded video, thumbnails and audio currently held.
-    #[cfg(test)]
-    fn buffered_bytes(&self) -> usize {
+    /// Memory the buffer uses.
+    pub fn buffered_bytes(&self) -> usize {
         let video: usize = self.video.iter().map(|v| v.packet.avcc_data.len()).sum();
         let thumbs: usize = self.thumbs.iter().map(|t| t.rgba.len()).sum();
         let audio: usize = self.audio.iter().map(|a| a.capacity() * size_of::<i16>()).sum();
@@ -315,7 +316,22 @@ pub struct ReplaySnapshot {
     pub thumbs: Vec<(u32, u32, Arc<[u8]>)>,
 }
 
+/// A clip without a filmstrip only lacks its preview.
+fn write_filmstrip(path: &Path, thumbs: &[(u32, u32, Arc<[u8]>)]) {
+    if thumbs.is_empty() {
+        log::warn!("No pictures for the preview of {}", path.display());
+    } else if let Err(err) = write_filmstrip_from_rgba_samples(path, thumbs) {
+        log::warn!("The preview was not written to {}: {err}", path.display());
+    }
+}
+
 impl ReplaySnapshot {
+    /// The most frames that one picture stands for, because those after it are missing.
+    fn longest_shown(&self) -> u32 {
+        let frame = (CAPTURE_TIMESCALE / self.fps.max(1)).max(1);
+        self.video_packets.iter().map(|p| p.duration_ticks / frame).max().unwrap_or(0)
+    }
+
     /// Persists this snapshot as a complete Replayo clip bundle (`clip.mp4`, 4 separate WAV stems,
     /// `filmstrip.bin`, and `clip.json`) ready for Dashboard hover-scrubbing and FilmCraft editing.
     pub fn write_bundle(
@@ -328,6 +344,15 @@ impl ReplaySnapshot {
         let folder = new_bundle_dir(clips_root, game_name, ClipKind::Clip);
         std::fs::create_dir_all(&folder).map_err(|e| format!("failed to create {}: {e}", folder.display()))?;
 
+        let started = Instant::now();
+        let given = self.video_packets.len();
+        let wanted = self.duration_ms * u64::from(self.fps) / 1_000;
+        log::info!(
+            "Writing a clip of {:.1} s to {}: {given} pictures for {wanted} frames, the longest shown for {}",
+            self.duration_ms as f64 / 1_000.0,
+            folder.display(),
+            self.longest_shown()
+        );
         let clip_mp4 = folder.join("clip.mp4");
         let filmstrip_path = folder.join("filmstrip.bin");
         let fcproj_path = folder.join("project.fcproj");
@@ -354,6 +379,7 @@ impl ReplaySnapshot {
             let active = has_audible_signal(&stems[idx]);
             // Never attach an empty Discord stem when Discord was not open / had no audio.
             if kind == AudioStemKind::Discord && !active {
+                log::info!("The clip gets no voice chat track, as nobody spoke");
                 continue;
             }
             let wav_path = folder.join(kind.file_name());
@@ -367,6 +393,7 @@ impl ReplaySnapshot {
             });
         }
 
+        log::debug!("The sound tracks of the clip took {} ms", started.elapsed().as_millis());
         let mixed = (!mix_inputs.is_empty()).then(|| mix_stems_stereo(&mix_inputs, audio_frames));
         let mut mux = ClipMuxer::create(
             &clip_mp4,
@@ -382,9 +409,8 @@ impl ReplaySnapshot {
         let mut blocks = mixed.as_deref().unwrap_or_default().chunks(SAMPLE_RATE as usize * 2);
         mux.finish(|| Ok(blocks.next().map(<[f32]>::to_vec).unwrap_or_default()))?;
 
-        if !self.thumbs.is_empty() {
-            let _ = write_filmstrip_from_rgba_samples(&filmstrip_path, &self.thumbs);
-        }
+        log::debug!("The video of the clip was finished after {} ms", started.elapsed().as_millis());
+        write_filmstrip(&filmstrip_path, &self.thumbs);
 
         let now = Utc::now();
         let size_bytes = file_size(&clip_mp4);
@@ -432,6 +458,8 @@ pub struct PlainRecordingSession {
     pending: Option<EncodedVideoPacket>,
     grid: FrameGrid,
     write_error: Option<String>,
+    /// Sound could not be written, which was logged.
+    sound_failed: bool,
     wav_writers: [Option<StreamingWavWriter>; 4],
     stem_audible: [bool; 4],
     /// Capture clock position of the first picture, where every stem starts.
@@ -490,6 +518,7 @@ impl PlainRecordingSession {
             pending: None,
             grid: FrameGrid::default(),
             write_error: None,
+            sound_failed: false,
             wav_writers: writers,
             stem_audible: [false; 4],
             audio_start: None,
@@ -523,6 +552,7 @@ impl PlainRecordingSession {
             return;
         }
         if !sps.is_empty() && self.sps != sps && self.write_error.is_none() {
+            log::error!("The recording ends here, as the video encoder had to be restarted");
             self.write_error = Some("the video encoder had to be restarted".to_owned());
         }
         if self.write_error.is_some() {
@@ -597,9 +627,7 @@ impl PlainRecordingSession {
         if !self.stem_audible[stem] && has_audible_signal(samples) {
             self.stem_audible[stem] = true;
         }
-        if let Some(w) = self.wav_writers[stem].as_mut() {
-            let _ = w.write_stereo_f32(samples);
-        }
+        self.write_sound(stem, samples);
         self.audio_written[stem] += (samples.len() / 2) as i64;
     }
 
@@ -607,11 +635,18 @@ impl PlainRecordingSession {
         const BLOCK: i64 = 4_800;
         let mut left = frames.max(0);
         self.audio_written[stem] += left;
-        while let Some(w) = self.wav_writers[stem].as_mut()
-            && left > 0
-        {
-            let _ = w.write_stereo_f32(&vec![0.0; left.min(BLOCK) as usize * 2]);
+        while self.wav_writers[stem].is_some() && left > 0 {
+            self.write_sound(stem, &vec![0.0; left.min(BLOCK) as usize * 2]);
             left -= BLOCK;
+        }
+    }
+
+    fn write_sound(&mut self, stem: usize, samples: &[f32]) {
+        if let Some(w) = self.wav_writers[stem].as_mut()
+            && let Err(err) = w.write_stereo_f32(samples)
+            && !std::mem::replace(&mut self.sound_failed, true)
+        {
+            log::error!("Recording sound could not be written: {err}");
         }
     }
 
@@ -680,7 +715,7 @@ impl PlainRecordingSession {
                     })
                     .collect()
             };
-            let _ = write_filmstrip_from_rgba_samples(&filmstrip_path, &sampled);
+            write_filmstrip(&filmstrip_path, &sampled);
         }
 
         let now = Utc::now();

@@ -10,6 +10,8 @@ mod overlay;
 pub mod ring;
 pub mod single_instance;
 pub mod splash;
+mod stats;
+pub mod system_info;
 mod thread_priority;
 pub mod video_capture;
 mod video_pipeline;
@@ -35,6 +37,8 @@ use replayo_core::games::DetectedGame;
 use replayo_core::library::ClipEntry;
 use replayo_core::settings::{AudioTrackSettings, CaptureSettings, ReplayoSettings};
 use ring::{PlainRecordingSession, ReplayRingBuffer, ReplaySnapshot};
+use stats::{Repeating, stats};
+use system_info::Load;
 use video_capture::{BgraFrame, ScreenCapturer, hardware_encoder};
 use video_pipeline::{FrameJob, VideoFormat, VideoPipeline};
 
@@ -184,6 +188,7 @@ impl CaptureController {
                     }))
                     .is_err()
                     {
+                        log::error!("The capture thread crashed; nothing is recorded any more");
                         push_event(
                             &shared_err,
                             CaptureEvent::Error(
@@ -351,6 +356,8 @@ struct CoordinatorRuntime {
     overlay: Overlay,
     recording_due: Option<Instant>,
     pace: Pace,
+    /// Why the screen cannot be captured.
+    trouble: Repeating,
 }
 
 impl CoordinatorRuntime {
@@ -361,6 +368,7 @@ impl CoordinatorRuntime {
 
 struct DueClip {
     write_at: Instant,
+    requested: Instant,
     /// Where it ends on the capture clock.
     end_ms: u64,
     /// Where to say that it failed, if not in the main window.
@@ -391,6 +399,11 @@ fn push_event(shared: &Mutex<SharedState>, ev: CaptureEvent) {
     }
 }
 
+fn push_error(shared: &Mutex<SharedState>, what: &str, err: String) {
+    log::error!("{what}: {err}");
+    push_event(shared, CaptureEvent::Error(err));
+}
+
 fn resolve_target_info(st: &SharedState) -> (Option<u32>, String, String) {
     if let Some(ov) = &st.target_override {
         let name = if ov.title.trim().is_empty() {
@@ -415,6 +428,7 @@ fn run_capture_coordinator(
     hk_rx: Receiver<HotkeyAction>,
     stop: Arc<AtomicBool>,
 ) {
+    log::info!("Capture starts");
     let _priority = thread_priority::video();
     let clock_start = Instant::now();
     let mut rt = CoordinatorRuntime {
@@ -426,6 +440,7 @@ fn run_capture_coordinator(
         overlay: Overlay::start(),
         recording_due: None,
         pace: Pace::default(),
+        trouble: Repeating::default(),
     };
     let mut video = VideoPipeline::start(Arc::clone(&shared), Arc::clone(&ring));
     let watcher = {
@@ -434,6 +449,7 @@ fn run_capture_coordinator(
         thread::Builder::new()
             .name("replayo-watch".to_owned())
             .spawn(move || watch_games_and_audio(clock_start, &shared, &ring, &meters, &mic_muted, &stop))
+            .map_err(|err| log::error!("Games and sound are not looked for: {err}"))
     };
 
     while !stop.load(Ordering::Relaxed) {
@@ -474,6 +490,7 @@ fn run_capture_coordinator(
         }
     }
 
+    log::info!("Capture ends");
     // Save an active recording first: the process ends once this thread does, and closing the
     // audio devices can stall.
     drop(video);
@@ -484,6 +501,7 @@ fn run_capture_coordinator(
     if let Ok(watcher) = watcher {
         let _ = watcher.join();
     }
+    log::info!("Capture has ended");
 }
 
 fn handle_control_messages(
@@ -503,6 +521,7 @@ fn handle_control_messages(
         match msg {
             ControlMsg::Shutdown => return false,
             ControlMsg::UpdateSettings(new_cfg) => {
+                log::debug!("Capture uses the new settings");
                 if let Ok(mut r) = ring.lock() {
                     r.set_window_secs(new_cfg.capture.clip_duration_secs.clamp(5, 300));
                 }
@@ -511,11 +530,16 @@ fn handle_control_messages(
                 }
             }
             ControlMsg::SetReplayEnabled(on) => {
+                log::info!("Replay buffer turned {}", if on { "on" } else { "off" });
                 if let Ok(mut st) = shared.lock() {
                     st.replay_enabled = on;
                 }
             }
             ControlMsg::SetTargetOverride(win) => {
+                match &win {
+                    Some(win) => log::info!("The user chose {} (process {}) as the game", win.exe_name, win.pid),
+                    None => log::info!("The game is found automatically"),
+                }
                 if let Ok(mut st) = shared.lock() {
                     st.target_override = win;
                 }
@@ -523,6 +547,7 @@ fn handle_control_messages(
             ControlMsg::ToggleMicMute => {
                 let muted = !mic_muted.load(Ordering::Relaxed);
                 mic_muted.store(muted, Ordering::SeqCst);
+                log::info!("Microphone {}", if muted { "muted" } else { "unmuted" });
                 if let Ok(mut st) = shared.lock() {
                     st.settings.audio.mic_muted = muted;
                 }
@@ -553,15 +578,22 @@ fn request_clip(
 ) {
     let wanted = from_hotkey && shared.lock().is_ok_and(|st| st.settings.capture.clip_overlay);
     let overlay = wanted.then(|| rt.overlay.clone());
+    let buffered = ring.lock().map_or(0, |r| r.buffered_duration_ms());
+    log::info!(
+        "Clip requested with {}: {:.1} s are in the replay buffer",
+        if from_hotkey { "the hotkey" } else { "a button" },
+        buffered as f64 / 1_000.0
+    );
     if let Some(overlay) = &overlay {
-        let buffered = ring.lock().map_or(0, |r| r.buffered_duration_ms());
         overlay.show(match buffered {
             0 => Notice::NothingToSave,
             ms => Notice::Clip(((ms + 500) / 1000).max(1) as u32),
         });
     }
+    let requested = Instant::now();
     rt.due_clips.push(DueClip {
-        write_at: Instant::now() + SETTLE,
+        write_at: requested + SETTLE,
+        requested,
         end_ms: rt.now_ms(),
         overlay,
     });
@@ -571,6 +603,7 @@ fn stop_recording(shared: &Mutex<SharedState>, rt: &mut CoordinatorRuntime) {
     if let Ok(mut st) = shared.lock()
         && let Some(rec) = st.recording.as_mut()
     {
+        log::info!("Recording is asked to stop after {:.1} s", rec.elapsed_ms() as f64 / 1_000.0);
         rec.stop_at(rt.now_ms());
         rt.recording_due.get_or_insert(Instant::now() + SETTLE);
     }
@@ -626,6 +659,8 @@ fn watch_games_and_audio(
         mic: None,
     };
     let mut last_look: Option<Instant> = None;
+    let mut load = Load::default();
+    let mut capturing = None;
     while !stop.load(Ordering::Relaxed) {
         if last_look.is_none_or(|at| at.elapsed() >= Duration::from_millis(650)) {
             refresh_game_and_discord(shared);
@@ -638,6 +673,13 @@ fn watch_games_and_audio(
         }) else {
             break;
         };
+        if capturing != Some(wanted.is_some()) {
+            capturing = Some(wanted.is_some());
+            log_capturing(shared, wanted.is_some());
+            stats().restart();
+            load.since_last();
+        }
+        stats().log_if_due(|| log_buffer(shared, ring, &mut load));
         match wanted {
             Some((settings, game_pid, discord_pid)) => audio.follow(&settings, game_pid, discord_pid),
             None => audio.close(),
@@ -647,6 +689,68 @@ fn watch_games_and_audio(
     drop(audio);
     if let Ok(store) = store {
         let _ = store.join();
+    }
+}
+
+/// Why capture runs now, or why it does not.
+fn log_capturing(shared: &Mutex<SharedState>, capturing: bool) {
+    let Ok(st) = shared.lock() else {
+        return;
+    };
+    let capture = &st.settings.capture;
+    if capturing {
+        log::info!(
+            "Capturing: {:?}, {} frames a second, {} Mbit/s, clips of {} s, graphics card's encoder {}",
+            capture.resolution,
+            capture.fps,
+            capture.video_bitrate_mbps,
+            capture.clip_duration_secs,
+            if capture.graphics_encoder { "allowed" } else { "turned off in Settings" }
+        );
+    } else if st.replay_enabled {
+        log::info!("Not capturing: no game is open, and only games are to be buffered");
+    } else {
+        log::info!("Not capturing: the replay buffer is off");
+    }
+}
+
+/// What the ten-second summary says besides the counts.
+fn log_buffer(shared: &Mutex<SharedState>, ring: &Mutex<ReplayRingBuffer>, load: &mut Load) {
+    let (secs, bytes) =
+        ring.lock().map_or((0, 0), |r| (r.buffered_duration_ms() / 1_000, r.buffered_bytes()));
+    let recording = shared
+        .lock()
+        .ok()
+        .and_then(|st| st.recording.as_ref().map(|rec| rec.elapsed_ms() / 1_000))
+        .map_or_else(String::new, |secs| format!(", recording for {secs} s"));
+    log::info!(
+        "Replay buffer: {secs} s in {:.0} MB{recording}; {}",
+        bytes as f64 / f64::from(1 << 20),
+        load.since_last().unwrap_or_else(|| "load unknown".to_owned())
+    );
+}
+
+fn log_voice_apps(apps: &[DetectedVoiceApp]) {
+    if apps.is_empty() {
+        log::info!("No voice chat is open");
+    }
+    for app in apps {
+        log::info!("Voice chat open: {} (process {})", app.exe_name, app.pid);
+    }
+}
+
+fn log_game(game: Option<&DetectedGame>) {
+    match game {
+        Some(game) => log::info!(
+            "Game found: {} (process {}), {}x{}, {}, {}",
+            game.exe_name,
+            game.pid,
+            game.resolution.0,
+            game.resolution.1,
+            if game.is_fullscreen { "covers the screen" } else { "in a window" },
+            if game.from_catalog { "known game" } else { "taken for a game" }
+        ),
+        None => log::info!("No game is open"),
     }
 }
 
@@ -662,14 +766,22 @@ fn refresh_game_and_discord(shared: &Mutex<SharedState>) {
         )
     };
 
+    let started = Instant::now();
     let next_game = detect_active_game(&custom_rules);
     let open_voice_apps = find_open_voice_apps(&discord_procs);
+    if started.elapsed() > Duration::from_secs(1) {
+        log::warn!("Looking for games took {} ms", started.elapsed().as_millis());
+    }
     let next_discord = open_voice_apps.first().map(|app| app.pid);
 
     if let Ok(mut st) = shared.lock() {
+        if st.discord_pid != next_discord {
+            log_voice_apps(&open_voice_apps);
+        }
         st.discord_pid = next_discord;
         st.open_voice_apps = open_voice_apps;
         if next_game.as_ref().map(|g| g.pid) != prev_game_pid {
+            log_game(next_game.as_ref());
             st.detected_game = next_game.clone();
             st.events.push_back(CaptureEvent::GameChanged(next_game));
         } else if next_game.is_some() {
@@ -726,6 +838,13 @@ impl AudioRoutes {
             self.apps = None;
             let voice_in_other =
                 key.game && game_pid.is_some() && key.discord && discord_pid.is_some();
+            log::info!(
+                "Sound tracks: game {}, voice chat {}, other sounds {}{}",
+                route(key.game, game_pid),
+                route(key.discord, discord_pid),
+                if key.other { "on" } else { "off" },
+                if voice_in_other { " with the voice chat taken out" } else { "" }
+            );
             let _ = self.sounds.send(Sound::Rerouted { voice_in_other });
             let handle = AudioCaptureHandle::start(AudioCaptureTarget {
                 game_pid,
@@ -752,8 +871,19 @@ impl AudioRoutes {
     }
 
     fn close(&mut self) {
+        if self.apps.is_some() || self.mic.is_some() {
+            log::info!("Sound is not captured any more");
+        }
         self.apps = None;
         self.mic = None;
+    }
+}
+
+fn route(on: bool, pid: Option<u32>) -> String {
+    match pid {
+        _ if !on => "off".to_owned(),
+        Some(pid) => format!("from process {pid}"),
+        None => "waiting for one to open".to_owned(),
     }
 }
 
@@ -784,14 +914,17 @@ fn store_audio(
                 }
                 canceller = voice_in_other.then(VoiceCanceller::default);
             }
-            Ok(Sound::Captured(chunk)) => match &mut canceller {
-                Some(c) if chunk.stem_idx == 2 => c.push_other(chunk),
-                Some(c) if chunk.stem_idx == 1 => {
-                    c.push_voice(&chunk);
-                    store(&chunk);
+            Ok(Sound::Captured(chunk)) => {
+                stats().sound(&chunk);
+                match &mut canceller {
+                    Some(c) if chunk.stem_idx == 2 => c.push_other(chunk),
+                    Some(c) if chunk.stem_idx == 1 => {
+                        c.push_voice(&chunk);
+                        store(&chunk);
+                    }
+                    _ => store(&chunk),
                 }
-                _ => store(&chunk),
-            },
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -820,10 +953,19 @@ fn capture_video_tick(
 
     let captured = rt.capturer.capture(None, interval / 2);
     let captured_slot = rt.capturing_slot.replace(slot);
+    let changed = matches!(captured, Ok(Some(_)));
+    let failed = captured.is_err();
     match captured {
-        Ok(Some(frame)) => rt.last_frame = Some(frame),
-        Ok(None) => {}
+        Ok(frame) => {
+            if rt.trouble.solved() {
+                log::info!("The screen is captured again");
+            }
+            rt.last_frame = frame.or(rt.last_frame.take());
+        }
         Err(err) => {
+            if let Some(err) = rt.trouble.problem(&err) {
+                log::error!("The screen could not be captured: {err}");
+            }
             if let Ok(mut st) = shared.lock() {
                 st.last_error = Some(err);
             }
@@ -856,6 +998,14 @@ fn capture_video_tick(
     rt.pace.due += slot - captured_slot;
     rt.pace.late += slot - captured_slot - 1;
     rt.pace.refused += u64::from(!taken);
+    let late = slot - captured_slot - 1;
+    let mut counts = stats().video();
+    counts.due += late + 1;
+    counts.late += late;
+    counts.longest_gap = counts.longest_gap.max(late);
+    counts.refused += u64::from(!taken);
+    counts.changed += u64::from(changed);
+    counts.capture_errors += u64::from(failed);
 }
 
 fn spawn_clip_writer(shared: Arc<Mutex<SharedState>>, ring: &Mutex<ReplayRingBuffer>, clip: DueClip) {
@@ -880,25 +1030,53 @@ fn spawn_clip_writer(shared: Arc<Mutex<SharedState>>, ring: &Mutex<ReplayRingBuf
     let snap = match snapshot {
         Ok(s) => s,
         Err(err) => {
-            push_event(&shared, CaptureEvent::Error(err));
+            push_error(&shared, "Nothing to make a clip of", err);
             return;
         }
     };
 
-    let _ = thread::Builder::new()
+    let writer = thread::Builder::new()
         .name("replayo-clip-save".to_owned())
         .spawn(move || {
             match snap.write_bundle(&clips_root, &game_name, &exe_name, &audio_settings) {
-                Ok(entry) => push_event(&shared, CaptureEvent::ClipSaved(entry)),
+                Ok(entry) => {
+                    log::info!(
+                        "Clip saved {} ms after it was requested: {}",
+                        clip.requested.elapsed().as_millis(),
+                        describe(&entry)
+                    );
+                    push_event(&shared, CaptureEvent::ClipSaved(entry));
+                }
                 Err(err) => {
-                    log::error!("Clip not saved: {err}");
                     if let Some(overlay) = clip.overlay {
                         overlay.show(Notice::Failed);
                     }
-                    push_event(&shared, CaptureEvent::Error(err));
+                    push_error(&shared, "Clip not saved", err);
                 }
             }
         });
+    if let Err(err) = writer {
+        log::error!("Clip not saved: {err}");
+    }
+}
+
+/// A saved clip or recording, for the log.
+fn describe(entry: &ClipEntry) -> String {
+    let tracks: Vec<String> = entry
+        .stems
+        .iter()
+        .map(|s| format!("{}{}", s.kind.display_name(), if s.has_audio { "" } else { " (silent)" }))
+        .collect();
+    format!(
+        "{:.1} s, {}x{} at {}, {:.1} MB, sound tracks: {}, in {}",
+        entry.duration_ms as f64 / 1_000.0,
+        entry.width,
+        entry.height,
+        entry.fps,
+        entry.size_bytes as f64 / f64::from(1 << 20),
+        if tracks.is_empty() { "none".to_owned() } else { tracks.join(", ") },
+        entry.folder.display()
+    )
 }
 
 fn start_plain_recording(shared: &Mutex<SharedState>, now_ms: u64) {
@@ -925,8 +1103,14 @@ fn start_plain_recording(shared: &Mutex<SharedState>, now_ms: u64) {
         now_ms,
         audio_cfg,
     ) {
-        Ok(sess) => st.recording = Some(sess),
-        Err(err) => st.events.push_back(CaptureEvent::Error(err)),
+        Ok(sess) => {
+            log::info!("Recording into {}", sess.folder.display());
+            st.recording = Some(sess);
+        }
+        Err(err) => {
+            log::error!("Recording not started: {err}");
+            st.events.push_back(CaptureEvent::Error(err));
+        }
     }
 }
 
@@ -934,11 +1118,20 @@ fn start_plain_recording(shared: &Mutex<SharedState>, now_ms: u64) {
 fn finish_active_recording(shared: &Arc<Mutex<SharedState>>) -> Option<JoinHandle<()>> {
     let rec = shared.lock().ok()?.recording.take()?;
     let shared_c = Arc::clone(shared);
+    let started = Instant::now();
     thread::Builder::new()
         .name("replayo-rec-finalize".to_owned())
         .spawn(move || match rec.finish() {
-            Ok(entry) => push_event(&shared_c, CaptureEvent::RecordingSaved(entry)),
-            Err(err) => push_event(&shared_c, CaptureEvent::Error(err)),
+            Ok(entry) => {
+                log::info!(
+                    "Recording saved in {} ms: {}",
+                    started.elapsed().as_millis(),
+                    describe(&entry)
+                );
+                push_event(&shared_c, CaptureEvent::RecordingSaved(entry));
+            }
+            Err(err) => push_error(&shared_c, "Recording not saved completely", err),
         })
+        .map_err(|err| log::error!("Recording not saved: {err}"))
         .ok()
 }

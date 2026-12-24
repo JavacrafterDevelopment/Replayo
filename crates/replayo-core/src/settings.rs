@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -289,10 +291,57 @@ impl ReplayoSettings {
 
     pub fn load() -> Self {
         let path = settings_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                log::info!("No settings in {} ({err}); using the defaults", path.display());
+                return Self::default();
+            }
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match serde_json::from_str(&raw) {
+            Ok(settings) => {
+                log::info!("Settings read from {}", path.display());
+                settings
+            }
+            Err(err) => {
+                log::error!("Settings in {} are not readable ({err}); using the defaults", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    /// All settings by name for the log, without the user's GitHub token.
+    pub fn for_log(&self) -> BTreeMap<String, String> {
+        fn collect(name: &str, value: &Value, out: &mut BTreeMap<String, String>) {
+            if let Value::Object(fields) = value {
+                for (field, value) in fields {
+                    let name = if name.is_empty() { field.clone() } else { format!("{name}.{field}") };
+                    collect(&name, value, out);
+                }
+            } else {
+                out.insert(name.to_owned(), value.to_string());
+            }
+        }
+        let mut hidden = self.clone();
+        if let Some(token) = &mut hidden.updates.github_token {
+            *token = "(hidden)".to_owned();
+        }
+        let mut out = BTreeMap::new();
+        collect("", &serde_json::to_value(&hidden).unwrap_or_default(), &mut out);
+        out
+    }
+
+    /// Logs the settings that differ from those in `before`, which it updates.
+    pub fn log_changes(&self, before: &mut BTreeMap<String, String>) {
+        let now = self.for_log();
+        for (name, value) in &now {
+            match before.get(name) {
+                Some(old) if old == value => {}
+                Some(old) => log::info!("Setting {name} changed from {old} to {value}"),
+                None => log::info!("Setting {name} is {value}"),
+            }
+        }
+        *before = now;
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -403,6 +452,18 @@ pub fn exports_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_tells_settings_apart_and_never_shows_the_token() {
+        let mut settings = ReplayoSettings::default();
+        settings.updates.github_token = Some("ghp_secret".into());
+        let mut known = settings.for_log();
+        assert_eq!(known["capture.fps"], "60");
+        assert!(!format!("{known:?}").contains("ghp_secret"));
+        settings.capture.fps = 30;
+        settings.log_changes(&mut known);
+        assert_eq!(known["capture.fps"], "30");
+    }
 
     #[test]
     fn default_clip_buffer_is_30_seconds() {

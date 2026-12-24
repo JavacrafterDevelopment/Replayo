@@ -11,12 +11,15 @@ mod encoder_check;
 mod filmcraft_audio;
 mod filmcraft_audio_in;
 mod filmcraft_host;
+mod job_log;
+mod log_file;
 mod recording_encoder;
 mod settings_view;
 mod startup;
 mod theme;
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -25,15 +28,15 @@ use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
 use craft::gpu::startup::{self as graphics_startup, Mode};
-use craft::platform::logs::{AppLogger, Filter, LogNames};
 use eframe::egui_wgpu::WgpuSetup;
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
-use replayo_capture::audio_capture::{list_input_devices, prime_audio_host};
+use replayo_capture::audio_capture::{list_input_devices, log_audio_devices, prime_audio_host};
 use replayo_capture::single_instance::{self, Launch};
 use replayo_capture::{CaptureController, CaptureEvent, CaptureMode, CaptureStatus};
 use replayo_core::library::{ClipEntry, ClipLibrary};
 use replayo_core::settings::{
-    ReplayoSettings, ThemePreference, app_data_dir, exports_dir, uninstaller_exe_path,
+    ReplayoSettings, ThemePreference, app_data_dir, exports_dir, is_portable_install,
+    uninstaller_exe_path,
 };
 use replayo_capture::old_install::{NotRemoved, OldInstall};
 use replayo_capture::splash::Splash;
@@ -49,6 +52,8 @@ use crate::theme::{apply_theme_preference, format_duration, install_replayo_them
 
 /// How often a running Replayo looks for updates.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+/// The user notices when the window does not react for this long.
+const SLOW_FRAME: Duration = Duration::from_millis(500);
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,13 @@ struct ToastNotice {
     clip_to_open: Option<ClipEntry>,
     expires_at: Instant,
     is_error: bool,
+}
+
+impl ToastNotice {
+    fn log(&self) {
+        let level = if self.is_error { log::Level::Warn } else { log::Level::Info };
+        log::log!(level, "Message to the user: {}", self.message);
+    }
 }
 
 struct SharedUpdateProgress {
@@ -110,6 +122,12 @@ struct StartedWith {
 
 struct ReplayoApp {
     tab: AppTab,
+    /// The tab the log last named.
+    logged_tab: Option<AppTab>,
+    /// The settings as the log last named them.
+    logged_settings: BTreeMap<String, String>,
+    /// When the frame that is being made was begun.
+    frame_started: Instant,
     /// The start window, until this one has painted something.
     splash: SharedSplash,
     settings: ReplayoSettings,
@@ -139,7 +157,8 @@ fn main() -> eframe::Result {
     if encoder_check::run_child(&args) {
         return Ok(());
     }
-    let logs_dir = app_data_dir().join("logs");
+    let log = log_file::start();
+    let logs_dir = log_file::dir();
     craft::platform::logs::crash::install("Replayo", APP_VERSION, Some(logs_dir.clone()));
 
     let reason = startup::Reason::from_args(&args);
@@ -151,11 +170,13 @@ fn main() -> eframe::Result {
         // The other copy lets go of its log and its program file only as its process ends.
         std::thread::sleep(Duration::from_millis(500));
     }
-    start_log(&logs_dir);
+    log.open(&logs_dir, APP_VERSION);
+    log_start(&args);
     cleanup_after_update();
     let forced_mode = parse_graphics_arg(&args);
 
     let mut settings = ReplayoSettings::load();
+    settings.log_changes(&mut BTreeMap::new());
     let recording_problem = recording_encoder::turn_off_after_crash(&mut settings);
     let started_with = match startup::prepare(reason, &mut settings) {
         startup::Next::Open(splash, problem) => StartedWith {
@@ -163,7 +184,10 @@ fn main() -> eframe::Result {
             problem: recording_problem.or(problem),
             just_updated: reason.updated,
         },
-        startup::Next::Exit => return Ok(()),
+        startup::Next::Exit => {
+            log_file::closed();
+            return Ok(());
+        }
     };
 
     limit_decoder_memory();
@@ -177,12 +201,16 @@ fn main() -> eframe::Result {
         let options = build_native_options(mode);
         let run_settings = settings.clone();
         let started_with = started_with.clone();
+        log::info!("Opening the window with graphics mode {}", mode.name());
         match eframe::run_native(
             "Replayo",
             options,
             Box::new(move |cc| Ok(Box::new(create_replayo_app(cc, run_settings, started_with)))),
         ) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                log_file::closed();
+                return Ok(());
+            }
             Err(err) if graphics_startup::is_graphics_failure(&err) => {
                 log::warn!("Graphics mode {} failed on startup: {err}", mode.name());
                 craft::platform::logs::crash::record(&format!(
@@ -193,6 +221,7 @@ fn main() -> eframe::Result {
             }
             Err(err) => {
                 craft::platform::logs::crash::record(&format!("Fatal startup error: {err}"));
+                log::error!("Replayo could not start: {err}");
                 show_startup_error_dialog(&err.to_string());
                 return Err(err);
             }
@@ -207,30 +236,23 @@ fn main() -> eframe::Result {
     craft::platform::logs::crash::record(&format!(
         "All graphics startup modes failed: {err}"
     ));
+    log::error!("No graphics mode works: {err}");
     show_startup_error_dialog(&err.to_string());
     Err(err)
 }
 
-/// What `replayo.log` holds unless `RUST_LOG` says otherwise. The app's own crate is `Replayo`.
-const LOG_FILTER: &str = "warn,Replayo*=info,replayo*=info,filmcraft*=info";
-
-/// Writes `replayo.log`, and keeps the logs of the last two runs. A crash inside a driver leaves no
-/// crash log, so the last lines here are what tells where it happened.
-fn start_log(logs_dir: &Path) {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| LOG_FILTER.to_owned());
-    let logger: &'static AppLogger = Box::leak(Box::new(AppLogger::new(
-        LogNames::new("replayo"),
-        Filter::parse(&filter),
-        true,
-    )));
-    if log::set_logger(logger).is_err() {
-        return;
-    }
-    log::set_max_level(Filter::parse(&filter).max());
-    if let Err(err) = logger.attach_dir(logs_dir) {
-        log::warn!("No log file: {err}");
-    }
-    log::info!("Replayo {APP_VERSION}");
+/// Logs how this copy was started and on what computer.
+fn log_start(args: &[String]) {
+    log::info!("Started as {}", args.join(" "));
+    log::info!(
+        "{} copy, data in {}",
+        if is_portable_install() { "Portable" } else { "Installed" },
+        app_data_dir().display()
+    );
+    let described = thread::Builder::new()
+        .name("replayo-computer".to_owned())
+        .spawn(replayo_capture::system_info::log_computer);
+    log_failure("The computer is not described", described);
 }
 
 /// Indexes the bundled fonts while the window and graphics device are being created. The editor
@@ -262,6 +284,7 @@ fn spawn_startup_scan(clips_root: PathBuf, ctx: egui::Context) -> Receiver<Start
             ctx.request_repaint();
             let _ = tx.send(StartupScan::Microphones(list_input_devices()));
             ctx.request_repaint();
+            log_audio_devices();
         });
     rx
 }
@@ -376,7 +399,14 @@ fn create_replayo_app(
 
     if let Some(rs) = &cc.wgpu_render_state {
         let gpu = rs.adapter.get_info();
-        log::info!("Graphics: {} ({}, {})", gpu.name, gpu.backend, gpu.driver_info);
+        log::info!(
+            "Window drawn by: {} ({:?}, {}, driver {} {})",
+            gpu.name,
+            gpu.device_type,
+            gpu.backend,
+            gpu.driver,
+            gpu.driver_info
+        );
         // wgpu panics on an uncaptured device error by default.
         rs.device.on_uncaptured_error(Arc::new(|err: eframe::wgpu::Error| {
             log::error!("GPU error: {err}");
@@ -418,8 +448,16 @@ fn create_replayo_app(
         None
     };
 
+    if let Some(toast) = &toast {
+        toast.log();
+    }
+    let logged_settings = settings.for_log();
+
     ReplayoApp {
         tab: AppTab::Dashboard,
+        logged_tab: None,
+        logged_settings,
+        frame_started: Instant::now(),
         splash,
         settings,
         library,
@@ -490,6 +528,12 @@ impl eframe::App for ReplayoApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_started = Instant::now();
+        if self.logged_tab != Some(self.tab) {
+            log::info!("Showing {:?}", self.tab);
+            self.logged_tab = Some(self.tab);
+        }
+        self.filmcraft.log_jobs();
         apply_theme_preference(ctx, self.settings.theme);
         self.filmcraft.set_theme(self.settings.theme);
         self.filmcraft.poll_graphics();
@@ -570,16 +614,33 @@ impl eframe::App for ReplayoApp {
                     }
                 }
             });
+        let took = self.frame_started.elapsed();
+        if took > SLOW_FRAME {
+            log::warn!("The window did not react for {} ms while showing {:?}", took.as_millis(), self.tab);
+        }
     }
 
     fn on_exit(&mut self) {
+        log::info!("The window was closed");
         self.filmcraft.on_exit();
         recording_encoder::on_exit();
-        let _ = self.settings.save();
+        self.save_settings();
     }
 }
 
 impl ReplayoApp {
+    fn save_settings(&mut self) {
+        self.settings.log_changes(&mut self.logged_settings);
+        if let Err(err) = self.settings.save() {
+            log::error!("Settings not saved: {err}");
+        }
+    }
+
+    fn show_toast(&mut self, toast: ToastNotice) {
+        toast.log();
+        self.toast = Some(toast);
+    }
+
     fn poll_startup_scan(&mut self) {
         while let Some(Ok(scan)) = self.startup_scan.as_ref().map(Receiver::try_recv) {
             match scan {
@@ -593,6 +654,7 @@ impl ReplayoApp {
                     self.library.clips = clips;
                 }
                 StartupScan::Microphones(names) => {
+                    log::info!("Microphones: {}", names.join("; "));
                     self.studio_state.input_devices = names;
                     self.startup_scan = None;
                 }
@@ -625,8 +687,8 @@ impl ReplayoApp {
         if self.filmcraft.opened().is_none()
             && self.filmcraft.open(ui.ctx(), &mut self.settings) == Opened::GraphicsTurnedOff
         {
-            let _ = self.settings.save();
-            self.toast = Some(ToastNotice {
+            self.save_settings();
+            self.show_toast(ToastNotice {
                 message: "Replayo closed last time while FilmCraft was starting your graphics \
                           card, so FilmCraft now runs without it. You can turn it back on in \
                           Settings."
@@ -646,7 +708,7 @@ impl ReplayoApp {
             && let Err(err) = load_clip_into_filmcraft(editor, &mut self.editor_state, clip)
         {
             self.tab = AppTab::Dashboard;
-            self.toast = Some(ToastNotice {
+            self.show_toast(ToastNotice {
                 message: format!("Could not open clip in FilmCraft: {err}"),
                 clip_to_open: None,
                 expires_at: Instant::now() + Duration::from_secs(7),
@@ -670,7 +732,7 @@ impl ReplayoApp {
                         self.open_clip_in_editor(entry);
                     } else {
                         let stem_count = entry.stems.len();
-                        self.toast = Some(ToastNotice {
+                        self.show_toast(ToastNotice {
                             message: format!(
                                 "Saved {} clip ({secs:.0}s) with {stem_count} separate audio tracks",
                                 entry.game_name
@@ -685,7 +747,7 @@ impl ReplayoApp {
                     self.library.clips.insert(0, entry.clone());
                     self.dashboard_state.invalidate_clip(&entry.id);
                     let secs = (entry.duration_ms as f32) / 1000.0;
-                    self.toast = Some(ToastNotice {
+                    self.show_toast(ToastNotice {
                         message: format!(
                             "Recording saved: {} ({})",
                             entry.game_name,
@@ -697,7 +759,7 @@ impl ReplayoApp {
                     });
                 }
                 CaptureEvent::MicMutedChanged(muted) => {
-                    self.toast = Some(ToastNotice {
+                    self.show_toast(ToastNotice {
                         message: if muted {
                             "Microphone muted".to_owned()
                         } else {
@@ -709,7 +771,7 @@ impl ReplayoApp {
                     });
                 }
                 CaptureEvent::Error(err) => {
-                    self.toast = Some(ToastNotice {
+                    self.show_toast(ToastNotice {
                         message: format!("Capture error: {err}"),
                         clip_to_open: None,
                         expires_at: Instant::now() + Duration::from_secs(7),
@@ -746,6 +808,7 @@ impl ReplayoApp {
 
     /// Restarts to install the update that was found, unless that would interrupt something.
     fn restart_to_update(&mut self, ctx: &egui::Context) {
+        log::info!("The user asks for the update");
         if self.capture.status().mode == CaptureMode::PlainRecording {
             self.show_error("Stop the recording first, then update.".to_owned());
             return;
@@ -775,7 +838,7 @@ impl ReplayoApp {
     }
 
     fn show_error(&mut self, message: String) {
-        self.toast = Some(ToastNotice {
+        self.show_toast(ToastNotice {
             message,
             clip_to_open: None,
             expires_at: Instant::now() + Duration::from_secs(9),
@@ -877,7 +940,7 @@ impl ReplayoApp {
                 self.settings.theme = self.settings.theme.next();
                 apply_theme_preference(ui.ctx(), self.settings.theme);
                 self.filmcraft.set_theme(self.settings.theme);
-                let _ = self.settings.save();
+                self.save_settings();
             }
             ui.add_space(6.0);
 
@@ -1030,14 +1093,18 @@ impl ReplayoApp {
                 self.tab = AppTab::Studio;
             }
             DashboardAction::ToggleFavorite(id) => {
-                let _ = self.library.toggle_favorite(&id);
+                log_failure("The clip was not marked", self.library.toggle_favorite(&id));
             }
             DashboardAction::RenameClip(id, new_title) => {
-                let _ = self.library.rename_clip(&id, new_title);
+                log_failure("The clip was not renamed", self.library.rename_clip(&id, new_title));
             }
             DashboardAction::DeleteClip(id) => {
-                if self.library.delete_clip(&id).is_ok() {
-                    self.dashboard_state.invalidate_clip(&id);
+                match self.library.delete_clip(&id) {
+                    Ok(()) => {
+                        log::info!("Deleted {id}");
+                        self.dashboard_state.invalidate_clip(&id);
+                    }
+                    Err(err) => log::error!("{id} was not deleted: {err}"),
                 }
             }
             DashboardAction::OpenFolder(path) => open_folder_in_os(&path),
@@ -1059,7 +1126,7 @@ impl ReplayoApp {
                 self.studio_state.input_devices = self.capture.list_microphones();
             }
             StudioAction::SettingsChanged => {
-                let _ = self.settings.save();
+                self.save_settings();
                 self.capture.update_settings(self.settings.clone());
             }
         }
@@ -1078,7 +1145,8 @@ impl ReplayoApp {
                     return;
                 };
                 let res = editor.session.execute("file.save", json!({}));
-                if res.is_err() {
+                if let Err(err) = &res {
+                    log::info!("The project has no file to save to yet ({err})");
                     let projects_dir = self.settings.projects_root();
                     let _ = std::fs::create_dir_all(&projects_dir);
                     if let Some(path) = rfd::FileDialog::new()
@@ -1087,9 +1155,11 @@ impl ReplayoApp {
                         .set_file_name("replayo-edit.fcproj")
                         .save_file()
                     {
-                        let _ = editor
+                        log::info!("Saving the project to {}", path.display());
+                        let saved = editor
                             .session
                             .execute("file.saveAs", json!({ "path": path }));
+                        log_failure("The project was not saved", saved);
                     }
                 }
             }
@@ -1101,7 +1171,7 @@ impl ReplayoApp {
             SettingsAction::Changed => {
                 apply_theme_preference(ctx, self.settings.theme);
                 self.filmcraft.set_theme(self.settings.theme);
-                let _ = self.settings.save();
+                self.save_settings();
                 self.capture.update_settings(self.settings.clone());
                 recording_encoder::offer(&self.settings);
             }
@@ -1114,7 +1184,7 @@ impl ReplayoApp {
                 if let Some(folder) = dialog.pick_folder() {
                     let _ = std::fs::create_dir_all(&folder);
                     self.settings.clips_dir = Some(folder.to_string_lossy().into_owned());
-                    let _ = self.settings.save();
+                    self.save_settings();
                     self.capture.update_settings(self.settings.clone());
                     self.rescan_library();
                 }
@@ -1126,7 +1196,7 @@ impl ReplayoApp {
             }
             SettingsAction::ResetClipsFolder => {
                 self.settings.clips_dir = None;
-                let _ = self.settings.save();
+                self.save_settings();
                 let dir = self.settings.clips_root();
                 let _ = std::fs::create_dir_all(&dir);
                 self.capture.update_settings(self.settings.clone());
@@ -1134,12 +1204,13 @@ impl ReplayoApp {
             }
             SettingsAction::LaunchUninstaller => {
                 if let Some(uninstaller) = uninstaller_exe_path() {
+                    log::info!("Starting {}", uninstaller.display());
                     match Command::new(&uninstaller).spawn() {
                         Ok(_) => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(err) => {
-                            self.toast = Some(ToastNotice {
+                            self.show_toast(ToastNotice {
                                 message: format!("Could not launch Replayo Uninstaller: {err}"),
                                 clip_to_open: None,
                                 expires_at: Instant::now() + Duration::from_secs(7),
@@ -1148,7 +1219,7 @@ impl ReplayoApp {
                         }
                     }
                 } else {
-                    self.toast = Some(ToastNotice {
+                    self.show_toast(ToastNotice {
                         message: "Replayo Uninstaller is only available for MSI installations."
                             .to_owned(),
                         clip_to_open: None,
@@ -1177,9 +1248,15 @@ impl ReplayoApp {
                         self.show_error(format!("The older copy was not removed: {err}"));
                     }
                 }
-                let _ = self.settings.save();
+                self.save_settings();
             }
         }
+    }
+}
+
+fn log_failure<T, E: std::fmt::Display>(what: &str, result: Result<T, E>) {
+    if let Err(err) = result {
+        log::error!("{what}: {err}");
     }
 }
 
@@ -1238,11 +1315,13 @@ fn local_offset(unix: i64) -> i32 {
 
 fn open_folder_in_os(path: &PathBuf) {
     #[cfg(windows)]
-    let _ = Command::new("explorer").arg(path).spawn();
+    let program = "explorer";
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(path).spawn();
+    let program = "open";
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(path).spawn();
+    let program = "xdg-open";
+    let opened = Command::new(program).arg(path).spawn();
+    log_failure(&format!("{} was not opened", path.display()), opened);
 }
 
 #[allow(dead_code)]

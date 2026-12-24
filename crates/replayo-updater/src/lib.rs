@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use replayo_core::settings::{UNINSTALLER_EXE_NAME, app_data_dir, is_msi_install_in_dir};
 use semver::Version;
@@ -265,20 +265,26 @@ fn fetch_update_json_uncached(token: Option<&str>) -> Result<String, String> {
     let refs_url = format!(
         "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git/info/refs?service=git-upload-pack"
     );
-    if let Ok(mut resp) = apply_auth(http.get(&refs_url), token).call()
-        && let Ok(bytes) = resp.body_mut().read_to_vec()
+    let refs = apply_auth(http.get(&refs_url), token)
+        .call()
+        .and_then(|mut resp| resp.body_mut().read_to_vec())
+        .map_err(|err| log::warn!("GitHub did not say which release is the newest: {err}"));
+    if let Ok(bytes) = refs
         && let Some(sha) = parse_updates_ref_sha(&bytes, UPDATES_BRANCH)
     {
         let raw_url = format!(
             "https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{sha}/update.json"
         );
-        if let Ok(mut raw_resp) = apply_auth(http.get(&raw_url), token).call()
-            && let Ok(text) = raw_resp.body_mut().read_to_string()
-        {
-            return Ok(text);
+        let text = apply_auth(http.get(&raw_url), token)
+            .call()
+            .and_then(|mut resp| resp.body_mut().read_to_string());
+        match text {
+            Ok(text) => return Ok(text),
+            Err(err) => log::warn!("{raw_url} could not be read: {err}"),
         }
     }
 
+    log::info!("Asking GitHub's API for update.json");
     // 2. Fallback: GitHub REST contents API (supports private repo + token cleanly)
     let api_url = format!(
         "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/update.json?ref={UPDATES_BRANCH}"
@@ -410,6 +416,28 @@ pub fn check_for_updates(
     channel: &str,
     github_token: Option<&str>,
 ) -> Result<Option<AvailableUpdate>, String> {
+    let started = Instant::now();
+    log::info!("Looking for a {channel} version newer than {current_version}");
+    let found = find_update(current_version, channel, github_token);
+    let took = started.elapsed().as_millis();
+    match &found {
+        Ok(Some(update)) => log::info!(
+            "Version {} is available (published {}, {}), found in {took} ms",
+            update.version,
+            update.published_at,
+            update.asset_url
+        ),
+        Ok(None) => log::info!("This is the newest version; the check took {took} ms"),
+        Err(err) => log::warn!("The update check failed after {took} ms: {err}"),
+    }
+    found
+}
+
+fn find_update(
+    current_version: &str,
+    channel: &str,
+    github_token: Option<&str>,
+) -> Result<Option<AvailableUpdate>, String> {
     match fetch_update_json_uncached(github_token) {
         Ok(json) => {
             let mut found = select_update_from_manifest(&json, current_version, channel)?;
@@ -419,6 +447,7 @@ pub fn check_for_updates(
             Ok(found)
         }
         Err(manifest_err) => {
+            log::warn!("No update.json ({manifest_err}); looking through the releases");
             match fetch_from_github_releases(current_version, channel, github_token) {
                 Ok(found) => Ok(found),
                 Err(rel_err) => Err(format!("{manifest_err}; {rel_err}")),
@@ -443,7 +472,10 @@ fn stream_download_and_hash(
     let resp = if has_token && let Some(api_url) = api_asset_url {
         apply_auth(http.get(api_url).header("Accept", "application/octet-stream"), token)
             .call()
-            .or_else(|_| apply_auth(http.get(primary_url), token).call())
+            .or_else(|err| {
+                log::warn!("The download through GitHub's API failed: {err}");
+                apply_auth(http.get(primary_url), token).call()
+            })
     } else {
         apply_auth(http.get(primary_url), token).call()
     }
@@ -599,7 +631,9 @@ pub fn install_update(
         return Err("The update has no checksum, so it cannot be verified.".to_owned());
     }
 
+    let started = Instant::now();
     let zip_path = app_data_dir().join("updater").join(PORTABLE_ZIP_NAME);
+    log::info!("Downloading version {} to {}", update.version, zip_path.display());
     let got = stream_download_and_hash(
         &update.asset_url,
         update.api_asset_url.as_deref(),
@@ -612,13 +646,23 @@ pub fn install_update(
         return Err(format!("The download is damaged (expected {expected}, got {got})."));
     }
 
+    log::info!(
+        "Downloaded {} bytes in {} ms, and the checksum is right",
+        fs::metadata(&zip_path).map_or(0, |m| m.len()),
+        started.elapsed().as_millis()
+    );
     on_install();
+    let started = Instant::now();
     let staging = app_dir.join(STAGING_DIR);
     let installed = extract_zip_safely(&zip_path, &staging)
         .and_then(|()| verify_staged_launcher_bundle(&staging))
         .and_then(|_| replace_files(&staging, app_dir));
     let _ = fs::remove_file(&zip_path);
     let _ = fs::remove_dir_all(&staging);
+    match &installed {
+        Ok(()) => log::info!("Version {} is in place after {} ms", update.version, started.elapsed().as_millis()),
+        Err(err) => log::error!("Version {} was not installed: {err}", update.version),
+    }
     installed
 }
 
@@ -667,6 +711,7 @@ fn replace_files(staging: &Path, app_dir: &Path) -> Result<(), String> {
             fs::rename(from, to)
         })();
         if let Err(err) = result {
+            log::error!("{} could not be replaced ({err}); putting the old files back", to.display());
             for path in moved_away {
                 let _ = fs::remove_file(path);
                 if let Err(err) = fs::rename(replaced_name(path), path) {
@@ -675,6 +720,7 @@ fn replace_files(staging: &Path, app_dir: &Path) -> Result<(), String> {
             }
             return Err(format!("Could not replace {}: {err}", to.display()));
         }
+        log::debug!("Replaced {}", to.display());
     }
     Ok(())
 }
