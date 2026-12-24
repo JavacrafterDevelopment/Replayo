@@ -210,6 +210,22 @@ fn show_video_capture_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool 
                 }
                 ui.end_row();
 
+                ui.label(RichText::new("Video Encoder").color(pal.text_secondary));
+                if ui
+                    .checkbox(
+                        &mut settings.capture.graphics_encoder,
+                        "Record with the graphics card (NVIDIA)",
+                    )
+                    .on_hover_text(
+                        "Leaves more of the processor to your game. Without a suitable graphics \
+                         card the processor is used. Turn this off if Replayo closes while it records.",
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+                ui.end_row();
+
                 ui.label(RichText::new("Instant Replay Clip Length").color(pal.text_secondary));
                 ui.horizontal(|ui| {
                     if ui

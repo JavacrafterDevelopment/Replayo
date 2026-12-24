@@ -739,6 +739,16 @@ impl Nvenc {
         }
     }
 
+    /// The finished pictures beyond the newest `leave`, for callers that cannot wait until the ring
+    /// is full. Waits for those the GPU has not finished yet.
+    pub fn read_ready(&mut self, leave: usize) -> Result<Vec<Packet>, String> {
+        let mut out = Vec::new();
+        while self.ready > leave {
+            out.push(self.read_oldest()?);
+        }
+        Ok(out)
+    }
+
     /// Finish the stream: every picture still inside comes out.
     pub fn flush(&mut self) -> Result<Vec<Packet>, String> {
         if !self.pending.is_empty() {
