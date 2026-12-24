@@ -9,15 +9,15 @@ use filmcraft_engine::Services as _;
 use filmcraft_media::{FrameRequest, MediaSource};
 use filmcraft_time::Tick;
 use image::imageops::FilterType;
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbImage, RgbaImage};
 
 const MAGIC: &[u8; 4] = b"RFS1";
 pub const DEFAULT_FRAME_COUNT: usize = 16;
 const THUMB_MAX_WIDTH: u32 = 320;
 const THUMB_MAX_HEIGHT: u32 = 180;
 /// The still on a clip's card is drawn larger than the scrub frames, so it is kept sharper.
-const POSTER_MAX_WIDTH: u32 = 640;
-const POSTER_MAX_HEIGHT: u32 = 360;
+pub const POSTER_MAX_WIDTH: u32 = 640;
+pub const POSTER_MAX_HEIGHT: u32 = 360;
 
 /// Decoded filmstrip frames held in memory for instant cursor-scrub previews on Dashboard clip tiles.
 #[derive(Clone)]
@@ -53,6 +53,14 @@ fn open_mp4(mp4_path: &Path) -> Result<Mp4Source, String> {
     Mp4Source::open_reader(&path_str, reader).map_err(|e| format!("failed to probe MP4 {}: {e}", mp4_path.display()))
 }
 
+/// Frees what decoding videos leaves behind for the next one: decoded frames, decoders and the
+/// buffers they reuse. Whatever is in use stays.
+pub fn free_decoders() {
+    filmcraft_codecs::release_idle();
+    filmcraft_frame::pool::trim_f32();
+    filmcraft_frame::pool::trim_planes();
+}
+
 /// The still picture for a clip's card: the cached one at `poster_path`, or the frame at
 /// `at_ms` of the video, which is then cached there.
 pub fn load_or_create_poster(video_path: &Path, poster_path: &Path, at_ms: u64) -> Result<FilmstripFrame, String> {
@@ -78,16 +86,9 @@ pub fn load_or_create_poster(video_path: &Path, poster_path: &Path, at_ms: u64) 
         image::imageops::resize(&img, w, h, FilterType::Triangle)
     };
 
-    let mut jpeg = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img.clone())
-        .to_rgb8()
-        .write_to(&mut jpeg, ImageFormat::Jpeg)
-        .map_err(|e| format!("failed encoding card picture: {e}"))?;
+    let jpeg = encode_jpeg(&image::DynamicImage::ImageRgba8(img.clone()).to_rgb8())?;
     // A read-only clips folder only costs the cache.
-    let tmp = poster_path.with_extension("jpg.tmp");
-    if std::fs::write(&tmp, jpeg.into_inner()).is_ok() {
-        let _ = std::fs::rename(&tmp, poster_path);
-    }
+    let _ = write_poster(poster_path, &jpeg);
     Ok(frame_of(img))
 }
 
@@ -139,13 +140,7 @@ pub fn generate_filmstrip_from_mp4(mp4_path: &Path, out_path: &Path, frame_count
         } else {
             img
         };
-        let rgb = image::DynamicImage::ImageRgba8(resized.clone()).to_rgb8();
-        let mut jpeg_buf = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(rgb)
-            .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
-            .map_err(|e| format!("failed encoding thumbnail JPEG: {e}"))?;
-
-        encoded_jpegs.push(jpeg_buf.into_inner());
+        encoded_jpegs.push(encode_jpeg(&image::DynamicImage::ImageRgba8(resized.clone()).to_rgb8())?);
         frames.push(FilmstripFrame {
             width: tw,
             height: th,
@@ -157,38 +152,41 @@ pub fn generate_filmstrip_from_mp4(mp4_path: &Path, out_path: &Path, frame_count
     Ok(Filmstrip { frames })
 }
 
-/// Builds a compact filmstrip file directly from captured RGBA frames (used during live capture
-/// so newly clipped videos have instant hover-scrub thumbnails with zero decode overhead!).
-pub fn write_filmstrip_from_rgba_samples(out_path: &Path, samples: &[(u32, u32, Arc<[u8]>)]) -> Result<Filmstrip, String> {
-    let mut frames = Vec::with_capacity(samples.len());
-    let mut encoded_jpegs = Vec::with_capacity(samples.len());
-    for (w, h, rgba) in samples {
-        let Some(img) = RgbaImage::from_raw(*w, *h, rgba.to_vec()) else {
-            continue;
-        };
-        let (tw, th) = fit_dims(*w, *h, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
-        let resized = if *w != tw || *h != th {
-            image::imageops::resize(&img, tw, th, FilterType::Triangle)
-        } else {
-            img
-        };
-        let rgb = image::DynamicImage::ImageRgba8(resized.clone()).to_rgb8();
-        let mut jpeg_buf = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(rgb)
-            .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
-            .map_err(|e| format!("failed encoding thumbnail JPEG: {e}"))?;
-        encoded_jpegs.push(jpeg_buf.into_inner());
-        frames.push(FilmstripFrame {
-            width: tw,
-            height: th,
-            rgba: resized.into_raw(),
-        });
+/// Compresses a picture that was taken while recording, `rgb` in rows from the top, so that keeping
+/// it costs kilobytes.
+pub fn encode_still(width: u32, height: u32, rgb: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = RgbImage::from_raw(width, height, rgb).ok_or_else(|| "invalid still size".to_string())?;
+    encode_jpeg(&img)
+}
+
+fn encode_jpeg(img: &RgbImage) -> Result<Vec<u8>, String> {
+    let mut jpeg = Cursor::new(Vec::new());
+    img.write_to(&mut jpeg, ImageFormat::Jpeg)
+        .map_err(|e| format!("failed encoding JPEG: {e}"))?;
+    Ok(jpeg.into_inner())
+}
+
+/// Writes the previews of a new clip from `stills`, JPEGs in the order they were taken: the scrub
+/// frames, and the middle one as the picture on its card. The video is not decoded for either.
+pub fn write_previews(strip_path: &Path, poster_path: &Path, stills: &[Arc<[u8]>]) -> Result<(), String> {
+    let mut frames = Vec::with_capacity(stills.len());
+    for still in stills {
+        let img = image::load_from_memory_with_format(still, ImageFormat::Jpeg)
+            .map_err(|e| format!("failed decoding a still: {e}"))?
+            .to_rgb8();
+        let (w, h) = fit_dims(img.width(), img.height(), THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
+        frames.push(encode_jpeg(&image::imageops::resize(&img, w, h, FilterType::Triangle))?);
     }
-    if frames.is_empty() {
-        return Err("no valid samples for filmstrip".into());
-    }
-    write_filmstrip_file(out_path, &encoded_jpegs)?;
-    Ok(Filmstrip { frames })
+    let middle = stills.get(stills.len() / 2).ok_or("no stills")?;
+    write_filmstrip_file(strip_path, &frames)?;
+    write_poster(poster_path, middle)
+}
+
+fn write_poster(path: &Path, jpeg: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("jpg.tmp");
+    std::fs::write(&tmp, jpeg)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 fn write_filmstrip_file(out_path: &Path, jpegs: &[Vec<u8>]) -> Result<(), String> {
@@ -245,7 +243,8 @@ pub fn load_filmstrip(path: &Path) -> Result<Filmstrip, String> {
     Ok(Filmstrip { frames })
 }
 
-fn fit_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+/// The size of a picture shrunk to fit `max_w` x `max_h`, keeping its shape.
+pub fn fit_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let sw = src_w.max(1) as f32;
     let sh = src_h.max(1) as f32;
     let scale = (max_w as f32 / sw).min(max_h as f32 / sh).min(1.0);
@@ -259,29 +258,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrips_rgba_samples_and_scrubs_across_frames() {
+    fn stills_become_scrub_frames_and_the_picture_on_the_card() {
         let dir = std::env::temp_dir().join(format!("replayo_fs_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("filmstrip.bin");
+        let (strip, poster) = (dir.join("filmstrip.bin"), dir.join("filmstrip.poster.jpg"));
 
-        let mut samples = Vec::new();
-        for i in 0..8u8 {
-            let mut rgba = vec![0u8; 64 * 36 * 4];
-            for px in rgba.chunks_exact_mut(4) {
-                px[0] = i * 30;
-                px[1] = 100;
-                px[2] = 200;
-                px[3] = 255;
-            }
-            samples.push((64, 36, Arc::from(rgba)));
-        }
+        let stills: Vec<Arc<[u8]>> = (0..8u8)
+            .map(|i| encode_still(640, 360, [i * 30, 100, 200].repeat(640 * 360)).unwrap().into())
+            .collect();
+        write_previews(&strip, &poster, &stills).unwrap();
 
-        let written = write_filmstrip_from_rgba_samples(&path, &samples).unwrap();
-        assert_eq!(written.frames.len(), 8);
-        let loaded = load_filmstrip(&path).unwrap();
+        let loaded = load_filmstrip(&strip).unwrap();
         assert_eq!(loaded.frames.len(), 8);
+        assert_eq!((loaded.frames[0].width, loaded.frames[0].height), (320, 180));
         assert!(loaded.frame_at(0.0).unwrap().rgba[0] < loaded.frame_at(1.0).unwrap().rgba[0]);
+        // The cached picture is used, as there is no video here to take one from.
+        let card = load_or_create_poster(&dir.join("clip.mp4"), &poster, 0).unwrap();
+        assert_eq!((card.width, card.height), (640, 360));
+        assert!(card.rgba[0].abs_diff(120) < 4, "the middle still, not {}", card.rgba[0]);
+        assert!(write_previews(&strip, &poster, &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

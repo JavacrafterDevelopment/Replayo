@@ -7,16 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use replayo_core::filmstrip::{POSTER_MAX_HEIGHT, POSTER_MAX_WIDTH, encode_still};
 use replayo_core::mp4_mux::EncodedVideoPacket;
 
-use crate::ring::ReplayRingBuffer;
+use crate::SharedState;
+use crate::ring::{ReplayRingBuffer, Still};
 use crate::stats::{Repeating, stats};
 use crate::thread_priority;
 use crate::video_capture::{
-    BgraFrame, BgraScaler, HardwareEncoderFactory, VideoEncoder, blank_yuv, create_h264_encoder,
-    downscale_bgra_to_rgba, give_up_hardware_encoder,
+    HardwareEncoderFactory, VideoEncoder, YuvPlanes, blank_yuv, create_h264_encoder,
+    give_up_hardware_encoder,
 };
-use crate::{SharedState, STRIP_THUMB_H, STRIP_THUMB_W};
 
 /// Frames that may wait for the encoder. More would only hide that it cannot keep up.
 const QUEUE: usize = 4;
@@ -49,7 +50,7 @@ pub struct FrameJob {
     pub slot: u64,
     pub format: VideoFormat,
     /// `None` until the screen could be captured once.
-    pub frame: Option<Arc<BgraFrame>>,
+    pub frame: Option<Arc<YuvPlanes>>,
     /// The graphics card's encoder, if it may be used.
     pub hardware: Option<HardwareEncoderFactory>,
 }
@@ -118,10 +119,9 @@ struct Worker<'a> {
     shared: &'a Mutex<SharedState>,
     ring: &'a Mutex<ReplayRingBuffer>,
     open: Option<OpenEncoder>,
-    scaler: BgraScaler,
-    /// The frame the scaler holds. An unchanged screen is not converted again.
-    converted: Option<(Arc<BgraFrame>, u32, u32)>,
-    last_thumb: Option<Instant>,
+    /// Shown while the screen cannot be captured.
+    blank: Option<Arc<YuvPlanes>>,
+    last_still: Option<Instant>,
     /// Why nothing can be encoded.
     trouble: Repeating,
 }
@@ -132,9 +132,8 @@ fn run(queue: &Receiver<Job>, shared: &Mutex<SharedState>, ring: &Mutex<ReplayRi
         shared,
         ring,
         open: None,
-        scaler: BgraScaler::default(),
-        converted: None,
-        last_thumb: None,
+        blank: None,
+        last_still: None,
         trouble: Repeating::default(),
     };
     while let Ok(job) = queue.recv() {
@@ -142,7 +141,7 @@ fn run(queue: &Receiver<Job>, shared: &Mutex<SharedState>, ring: &Mutex<ReplayRi
             Job::Frame(job) => worker.encode(&job),
             Job::Pause => {
                 worker.close("capture is paused");
-                worker.converted = None;
+                worker.blank = None;
             }
         }
     }
@@ -230,23 +229,22 @@ impl Worker<'_> {
         Ok(())
     }
 
-    fn convert(&mut self, job: &FrameJob, format: VideoFormat) {
+    /// The picture for the encoder, which may still have the size of before: a recording keeps its
+    /// size until it ends.
+    fn picture(&mut self, job: &FrameJob, format: VideoFormat) -> Arc<YuvPlanes> {
         let (w, h) = (format.width, format.height);
-        let Some(frame) = &job.frame else {
-            return;
-        };
-        let known = self
-            .converted
-            .as_ref()
-            .is_some_and(|(f, cw, ch)| Arc::ptr_eq(f, frame) && (*cw, *ch) == (w, h));
-        if !known {
-            // Let go of the old frame first, so capture can use its buffer again.
-            self.converted = None;
-            let started = Instant::now();
-            self.scaler.convert(&frame.data, frame.width, frame.height, w, h);
-            stats().video().converting.add(started.elapsed());
-            self.converted = Some((Arc::clone(frame), w, h));
+        if let Some(frame) = &job.frame {
+            self.blank = None;
+            return if (frame.width, frame.height) == (w, h) {
+                Arc::clone(frame)
+            } else {
+                Arc::new(frame.resized(w, h))
+            };
         }
+        let blank = self.blank.take().filter(|b| (b.width, b.height) == (w, h));
+        let blank = blank.unwrap_or_else(|| Arc::new(blank_yuv(w, h)));
+        self.blank = Some(Arc::clone(&blank));
+        blank
     }
 
     fn encode(&mut self, job: &FrameJob) {
@@ -257,19 +255,14 @@ impl Worker<'_> {
         let Some(format) = self.open.as_ref().map(|open| open.format) else {
             return;
         };
-        self.convert(job, format);
+        let picture = self.picture(job, format);
         let Some(open) = self.open.as_mut() else {
             return;
         };
         let ticks = 90_000 / format.fps.max(1);
         let pts = (job.slot - open.first_slot) as i64 * i64::from(ticks);
         let started = Instant::now();
-        let encoded = if job.frame.is_some() {
-            open.encoder.encode_yuv(self.scaler.planes(), pts, ticks)
-        } else {
-            open.encoder.encode_yuv(&blank_yuv(format.width, format.height), pts, ticks)
-        };
-        let packets = match encoded {
+        let packets = match open.encoder.encode_yuv(&picture, pts, ticks) {
             Ok(packets) => {
                 if self.trouble.solved() {
                     log::info!("{} encodes again", open.encoder.backend_name());
@@ -300,15 +293,15 @@ impl Worker<'_> {
             format.slot_ms(first_slot + frames.max(0) as u64)
         };
         let now_ms = format.slot_ms(job.slot);
-        let thumb = self.thumbnail(job);
+        let still = job.frame.is_some().then(|| self.still(&picture, now_ms)).flatten();
 
         if let Ok(mut ring) = self.ring.lock() {
             ring.set_sps_pps(sps.clone(), pps.clone());
             for packet in packets.iter().cloned() {
                 ring.push_video(shown_at(packet.pts_ticks), packet);
             }
-            if let Some(thumb) = &thumb {
-                ring.push_thumb(now_ms, STRIP_THUMB_W, STRIP_THUMB_H, Arc::clone(thumb));
+            if let Some(still) = &still {
+                ring.push_still(still.clone());
             }
         }
         if let Ok(mut st) = self.shared.lock()
@@ -320,27 +313,24 @@ impl Worker<'_> {
             for packet in packets {
                 rec.push_video(shown_at(packet.pts_ticks), &sps, &pps, packet);
             }
-            if let Some(thumb) = thumb {
-                rec.push_thumb(now_ms, STRIP_THUMB_W, STRIP_THUMB_H, thumb);
+            if let Some(still) = still {
+                rec.push_still(still);
             }
         }
     }
 
-    fn thumbnail(&mut self, job: &FrameJob) -> Option<Arc<[u8]>> {
+    /// Every now and then, a small JPEG of `picture` for the previews of clips.
+    fn still(&mut self, picture: &YuvPlanes, timestamp_ms: u64) -> Option<Still> {
         const EVERY: Duration = Duration::from_millis(1_800);
-        let frame = job.frame.as_ref()?;
-        if self.last_thumb.is_some_and(|at| at.elapsed() < EVERY) {
+        if self.last_still.is_some_and(|at| at.elapsed() < EVERY) {
             return None;
         }
-        self.last_thumb = Some(Instant::now());
-        let rgba = downscale_bgra_to_rgba(
-            &frame.data,
-            frame.width,
-            frame.height,
-            STRIP_THUMB_W,
-            STRIP_THUMB_H,
-        );
-        Some(rgba.into())
+        self.last_still = Some(Instant::now());
+        let (width, height, rgb) = picture.still(POSTER_MAX_WIDTH, POSTER_MAX_HEIGHT);
+        encode_still(width, height, rgb)
+            .map_err(|err| log::warn!("No picture for previews: {err}"))
+            .ok()
+            .map(|jpeg| Still { timestamp_ms, jpeg: jpeg.into() })
     }
 }
 

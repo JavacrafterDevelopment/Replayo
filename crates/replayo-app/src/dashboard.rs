@@ -2,24 +2,18 @@
 //! headings, with instant filtering, favorites, rename/delete, adaptive Light/Dark/System theme,
 //! and one-click FilmCraft opening.
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align2, Button, Color32, ColorImage, CornerRadius, FontId, Id, Pos2, Rect, Response, RichText,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    Align2, Button, Color32, CornerRadius, FontId, Id, Pos2, Rect, Response, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2,
 };
 use replayo_capture::CaptureStatus;
-use replayo_core::filmstrip::{
-    DEFAULT_FRAME_COUNT, Filmstrip, FilmstripFrame, generate_filmstrip_from_mp4, load_filmstrip,
-    load_or_create_poster,
-};
 use replayo_core::library::{ClipEntry, ClipKind, ClipLibrary, ClipSection, ClipSort, group_clips};
 
+use crate::previews::{ClipPreview, ClipPreviews};
 use crate::theme::{ThemePalette, card_frame, format_duration, palette, semibold};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +35,6 @@ pub enum DashboardAction {
     RefreshLibrary,
 }
 
-/// Clip previews kept loaded. One holds a still and 16 thumbnails, about 5 MB.
-const MAX_LOADED_STRIPS: usize = 24;
-
 /// The narrowest a card gets before the grid drops a column.
 const MIN_CARD_WIDTH: f32 = 300.0;
 const CARD_SPACING: f32 = 16.0;
@@ -53,28 +44,6 @@ const CARD_ROUNDING: u8 = 7;
 const HEADING_HEIGHT: f32 = 44.0;
 const CAPTION_HEIGHT: f32 = 32.0;
 
-struct StripJob {
-    clip_id: String,
-    video_path: PathBuf,
-    strip_path: PathBuf,
-    poster_path: PathBuf,
-    /// The moment of the video the still shows.
-    poster_ms: u64,
-}
-
-/// What the loader sends back for a clip: its scrub frames first, then its sharper still.
-enum PreviewReady {
-    Strip(String, Option<Filmstrip>),
-    Poster(String, FilmstripFrame),
-}
-
-/// The pictures of one clip on the grid.
-#[derive(Default)]
-struct ClipPreview {
-    frames: Vec<TextureHandle>,
-    poster: Option<TextureHandle>,
-}
-
 pub struct DashboardState {
     pub filter_tab: FilterTab,
     pub selected_game: Option<String>,
@@ -82,48 +51,11 @@ pub struct DashboardState {
     pub sort: ClipSort,
     pub rename_target: Option<(String, String)>,
     pub confirm_delete: Option<String>,
-    previews: HashMap<String, ClipPreview>,
-    /// The frame each loaded clip was last on screen, to unload the ones scrolled away longest.
-    last_shown: HashMap<String, u64>,
-    requested: HashSet<String>,
-    failed: HashSet<String>,
-    job_tx: Sender<StripJob>,
-    ready_rx: Receiver<PreviewReady>,
+    previews: ClipPreviews,
 }
 
 impl DashboardState {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (job_tx, job_rx) = channel::<StripJob>();
-        let (ready_tx, ready_rx) = channel::<PreviewReady>();
-        let wake = ctx.clone();
-
-        let _ = thread::Builder::new()
-            .name("replayo-strip-loader".to_owned())
-            .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    let loaded = load_filmstrip(&job.strip_path).ok().or_else(|| {
-                        if job.video_path.exists() {
-                            generate_filmstrip_from_mp4(
-                                &job.video_path,
-                                &job.strip_path,
-                                DEFAULT_FRAME_COUNT,
-                            )
-                            .ok()
-                        } else {
-                            None
-                        }
-                    });
-                    let _ = ready_tx.send(PreviewReady::Strip(job.clip_id.clone(), loaded));
-                    wake.request_repaint();
-                    if let Ok(poster) =
-                        load_or_create_poster(&job.video_path, &job.poster_path, job.poster_ms)
-                    {
-                        let _ = ready_tx.send(PreviewReady::Poster(job.clip_id, poster));
-                        wake.request_repaint();
-                    }
-                }
-            });
-
         Self {
             filter_tab: FilterTab::All,
             selected_game: None,
@@ -131,86 +63,12 @@ impl DashboardState {
             sort: ClipSort::Newest,
             rename_target: None,
             confirm_delete: None,
-            previews: HashMap::new(),
-            last_shown: HashMap::new(),
-            requested: HashSet::new(),
-            failed: HashSet::new(),
-            job_tx,
-            ready_rx,
+            previews: ClipPreviews::new(ctx),
         }
     }
 
     pub fn invalidate_clip(&mut self, clip_id: &str) {
-        self.previews.remove(clip_id);
-        self.last_shown.remove(clip_id);
-        self.requested.remove(clip_id);
-        self.failed.remove(clip_id);
-    }
-
-    fn poll_ready_previews(&mut self, ctx: &egui::Context) {
-        let load = |name: String, frame: &FilmstripFrame| {
-            let size = [frame.width as usize, frame.height as usize];
-            let image = ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
-            ctx.load_texture(name, image, TextureOptions::LINEAR)
-        };
-        while let Ok(msg) = self.ready_rx.try_recv() {
-            match msg {
-                // A clip unloaded or deleted since it was asked for stays unloaded.
-                PreviewReady::Strip(id, _) | PreviewReady::Poster(id, _)
-                    if !self.requested.contains(&id) => {}
-                PreviewReady::Strip(id, Some(strip)) if !strip.frames.is_empty() => {
-                    let frames = strip.frames.iter().enumerate();
-                    self.previews.entry(id.clone()).or_default().frames = frames
-                        .map(|(i, frame)| load(format!("clip_{id}_{i}"), frame))
-                        .collect();
-                }
-                PreviewReady::Strip(id, _) => {
-                    self.failed.insert(id);
-                }
-                PreviewReady::Poster(id, poster) => {
-                    let texture = load(format!("clip_{id}_poster"), &poster);
-                    self.previews.entry(id).or_default().poster = Some(texture);
-                }
-            }
-        }
-    }
-
-    /// Loads the preview of a clip that is on screen.
-    fn note_shown(&mut self, clip: &ClipEntry, frame: u64) {
-        self.last_shown.insert(clip.id.clone(), frame);
-        self.ensure_strip_requested(clip);
-    }
-
-    /// Unloads the previews that have been off screen longest once more than
-    /// [`MAX_LOADED_STRIPS`] are loaded; they load again when scrolled back to.
-    fn unload_hidden_strips(&mut self, frame: u64) {
-        let excess = self.previews.len().saturating_sub(MAX_LOADED_STRIPS);
-        if excess == 0 {
-            return;
-        }
-        let mut hidden: Vec<(u64, String)> = self
-            .previews
-            .keys()
-            .map(|id| (self.last_shown.get(id).copied().unwrap_or(0), id.clone()))
-            .filter(|(shown, _)| *shown != frame)
-            .collect();
-        hidden.sort_unstable();
-        for (_, id) in hidden.into_iter().take(excess) {
-            self.invalidate_clip(&id);
-        }
-    }
-
-    fn ensure_strip_requested(&mut self, clip: &ClipEntry) {
-        if !self.requested.insert(clip.id.clone()) {
-            return;
-        }
-        let _ = self.job_tx.send(StripJob {
-            clip_id: clip.id.clone(),
-            video_path: clip.video_path.clone(),
-            strip_path: clip.filmstrip_path.clone(),
-            poster_path: clip.poster_path(),
-            poster_ms: clip.duration_ms / 2,
-        });
+        self.previews.forget(clip_id);
     }
 }
 
@@ -220,7 +78,7 @@ pub fn show_dashboard(
     library: &ClipLibrary,
     capture_status: &CaptureStatus,
 ) -> Option<DashboardAction> {
-    state.poll_ready_previews(ui.ctx());
+    state.previews.poll(ui.ctx());
     let mut action = None;
 
     let kind_filter = match state.filter_tab {
@@ -259,7 +117,7 @@ pub fn show_dashboard(
                 }
             }
         });
-    state.unload_hidden_strips(ui.ctx().cumulative_frame_nr());
+    state.previews.unload_unused(ui.ctx().cumulative_frame_nr());
 
     action
 }
@@ -531,7 +389,6 @@ fn show_clip_card(
     let id = Id::unique(("clip_card", &clip.id));
     let picture = card.with_max_y(card.bottom() - CARD_FOOTER_HEIGHT);
     let footer = card.with_min_y(picture.bottom());
-    state.note_shown(clip, ui.ctx().cumulative_frame_nr());
 
     ui.painter().rect_filled(card, CARD_ROUNDING, pal.bg_card);
     let resp = ui
@@ -541,8 +398,8 @@ fn show_clip_card(
     let hover_t = resp
         .hover_pos()
         .map(|pos| ((pos.x - picture.left()) / picture.width()).clamp(0.0, 1.0));
-    let waiting = if state.failed.contains(&clip.id) { "No preview" } else { "Loading preview..." };
-    draw_picture(ui, picture, hover_t, state.previews.get(&clip.id), clip, waiting);
+    let preview = state.previews.show(clip, hover_t.is_some(), ui.ctx().cumulative_frame_nr());
+    draw_picture(ui, picture, hover_t, preview, clip);
     let hovered = ui.rect_contains_pointer(card);
     if resp.clicked() {
         *action = Some(DashboardAction::OpenInFilmcraft(Box::new(clip.clone())));
@@ -567,9 +424,8 @@ fn draw_picture(
     ui: &Ui,
     rect: Rect,
     hover_t: Option<f32>,
-    preview: Option<&ClipPreview>,
+    preview: &ClipPreview,
     clip: &ClipEntry,
-    waiting: &str,
 ) {
     let pal = palette(ui.ctx());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -581,15 +437,7 @@ fn draw_picture(
     };
     painter.rect_filled(rect, rounding, pal.media_backdrop);
 
-    let frames = preview.map(|p| p.frames.as_slice()).unwrap_or_default();
-    let still = preview.and_then(|p| p.poster.as_ref()).or(frames.get(frames.len() / 2));
-    let shown = match hover_t {
-        Some(t) if !frames.is_empty() => {
-            frames.get((t * (frames.len() - 1) as f32).round() as usize)
-        }
-        _ => still,
-    };
-    if let Some(texture) = shown {
+    if let Some(texture) = preview.picture(hover_t) {
         let picture = egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
             .with_texture(texture.id(), cover_uv(texture.size_vec2(), rect.size()));
         painter.add(picture);
@@ -597,7 +445,7 @@ fn draw_picture(
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            waiting,
+            if preview.failed { "No preview" } else { "Loading preview..." },
             FontId::proportional(12.5),
             Color32::from_rgb(180, 180, 185),
         );

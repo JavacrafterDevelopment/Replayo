@@ -103,6 +103,9 @@ pub struct Config {
     pub sar: Option<(u32, u32)>,
     /// Allow one B-frame between references when the encoder and the profile support it.
     pub bframes: bool,
+    /// Buffers for pictures in flight, each the size of one uncompressed picture. `None` takes as
+    /// many as exporting at full speed can use.
+    pub buffers: Option<usize>,
 }
 
 impl Default for Config {
@@ -124,6 +127,7 @@ impl Default for Config {
             level: None,
             sar: None,
             bframes: false,
+            buffers: None,
         }
     }
 }
@@ -262,6 +266,7 @@ pub fn hevc_available() -> bool {
             multipass: false,
             spatial_aq: false,
             lookahead: None,
+            buffers: None,
         };
         let result = Nvenc::new(&probe);
         if let Err(why) = &result {
@@ -323,6 +328,7 @@ pub fn hevc_hdr_available() -> bool {
             multipass: false,
             spatial_aq: false,
             lookahead: None,
+            buffers: None,
         };
         let result = Nvenc::with_signal(&probe, &Signal::default());
         if let Err(why) = &result {
@@ -369,6 +375,7 @@ pub fn av1_available() -> bool {
             multipass: false,
             spatial_aq: false,
             lookahead: None,
+            buffers: None,
         };
         let result = Nvenc::new(&probe);
         if let Err(why) = &result {
@@ -428,6 +435,7 @@ pub fn av1_hdr_available() -> bool {
             multipass: false,
             spatial_aq: false,
             lookahead: None,
+            buffers: None,
         };
         let result = Nvenc::with_signal(&probe, &Signal::default());
         if let Err(why) = &result {
@@ -554,7 +562,7 @@ impl Nvenc {
         {
             (la as usize + 8).max(RING)
         } else {
-            RING
+            cfg.buffers.unwrap_or(RING).max(1)
         };
         log::info!("NVENC: starting the encoder, {params:?}, {ring} buffers");
         session.initialize(&params, ring)?;

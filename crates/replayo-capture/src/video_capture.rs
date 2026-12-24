@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, Preset, Profile, RateControl, YuvFrame};
+use replayo_core::filmstrip::fit_dims;
 use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
 
 /// Opens a hardware encoder for `(width, height, fps, bitrate_kbps)`.
@@ -35,12 +36,28 @@ pub fn give_up_hardware_encoder(why: &str) {
     HARDWARE_ENCODER_FAILED.store(true, Ordering::Relaxed);
 }
 
-/// Captured BGRA desktop frame (top-down row order, 4 bytes per pixel).
-#[derive(Debug, Clone)]
-pub struct BgraFrame {
+/// The screen as Windows shows it: BGRA rows from the top, each `pitch` bytes after the one before.
+/// Only looked at, never kept, as one 4K picture of it is 33 MB.
+#[derive(Clone, Copy)]
+pub struct BgraView<'a> {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    pub pitch: usize,
+    pub data: &'a [u8],
+}
+
+impl BgraView<'_> {
+    fn is_whole(&self) -> bool {
+        let row = self.width as usize * 4;
+        self.width > 0
+            && self.height > 0
+            && self.pitch >= row
+            && self.data.len() >= self.pitch * (self.height as usize - 1) + row
+    }
+
+    fn row(&self, y: usize) -> &[[u8; 4]] {
+        self.data[y * self.pitch..][..self.width as usize * 4].as_chunks().0
+    }
 }
 
 /// Planar 8-bit 4:2:0 YUV frame ready for H.264 encoding (even dimensions).
@@ -51,6 +68,65 @@ pub struct YuvPlanes {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+}
+
+impl YuvPlanes {
+    /// A copy in another size. A recording keeps its size when the screen gets another one.
+    pub fn resized(&self, width: u32, height: u32) -> Self {
+        let mut out = blank_yuv(width, height);
+        let plane = |from: &[u8], (sw, sh): (usize, usize), to: &mut [u8], (w, h): (usize, usize)| {
+            for (y, row) in to.chunks_exact_mut(w).enumerate() {
+                let line = &from[y * sh / h * sw..][..sw];
+                for (x, out) in row.iter_mut().enumerate() {
+                    *out = line[x * sw / w];
+                }
+            }
+        };
+        let from = (self.width as usize, self.height as usize);
+        let to = (out.width as usize, out.height as usize);
+        let half = |(w, h): (usize, usize)| (w / 2, h / 2);
+        plane(&self.y, from, &mut out.y, to);
+        plane(&self.u, half(from), &mut out.u, half(to));
+        plane(&self.v, half(from), &mut out.v, half(to));
+        out
+    }
+
+    /// The picture as RGB rows, shrunk to fit `max_w` x `max_h`.
+    pub fn still(&self, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
+        let (w, h) = fit_dims(self.width, self.height, max_w, max_h);
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        // Averages the pixels that each one of the still stands for, looking at 4 x 4 at most.
+        let mean = |plane: &[u8], (pw, ph): (usize, usize), x: usize, y: usize| {
+            let span = |at: usize, len: usize, of: u32| {
+                let start = at * len / of as usize;
+                let end = ((at + 1) * len / of as usize).clamp(start + 1, len.max(start + 1));
+                (start..end).step_by((end - start).div_ceil(4))
+            };
+            let (mut sum, mut count) = (0u32, 0u32);
+            for sy in span(y, ph, h) {
+                let line = &plane[sy * pw..][..pw];
+                for sx in span(x, pw, w) {
+                    sum += u32::from(line[sx]);
+                    count += 1;
+                }
+            }
+            sum as f32 / count.max(1) as f32
+        };
+        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let luma = (mean(&self.y, (sw, sh), x, y) - 16.0) * (255.0 / 219.0);
+                let u = (mean(&self.u, (sw / 2, sh / 2), x, y) - 128.0) * (255.0 / 224.0);
+                let v = (mean(&self.v, (sw / 2, sh / 2), x, y) - 128.0) * (255.0 / 224.0);
+                rgb.extend([
+                    (luma + 1.5748 * v).round() as u8,
+                    (luma - 0.1873 * u - 0.4681 * v).round() as u8,
+                    (luma + 1.8556 * u).round() as u8,
+                ]);
+            }
+        }
+        (w, h, rgb)
+    }
 }
 
 /// Trait implemented by H.264 encoder backends.
@@ -66,9 +142,8 @@ pub trait VideoEncoder: Send {
     fn backend_name(&self) -> &'static str;
 }
 
-/// Reusable BGRA -> YUV420 (BT.709, limited range) scaler. Keeps its lookup table and output
-/// planes between frames: allocating several megabytes sixty times a second costs more than the
-/// conversion itself.
+/// Scales and converts BGRA to YUV420 (BT.709, limited range). Keeps its lookup table and rows
+/// between frames.
 #[derive(Debug, Default)]
 pub struct BgraScaler {
     src_w: u32,
@@ -76,40 +151,52 @@ pub struct BgraScaler {
     /// Source pixel for each output column; empty when the widths match.
     x_map: Vec<usize>,
     row: Vec<[u8; 4]>,
-    planes: YuvPlanes,
+    /// Luma and chroma of a source row that gets stretched.
+    unstretched: [Vec<u8>; 3],
 }
 
 impl BgraScaler {
-    /// The result of the last [`Self::convert`].
-    pub fn planes(&self) -> &YuvPlanes {
-        &self.planes
-    }
-
-    pub fn convert(&mut self, src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> &YuvPlanes {
+    /// Fills `out`, which gets the size `dst_w` x `dst_h`, both made even.
+    pub fn convert(&mut self, src: BgraView<'_>, (dst_w, dst_h): (u32, u32), out: &mut YuvPlanes) {
         let dw = (dst_w & !1).max(2);
         let dh = (dst_h & !1).max(2);
-        if self.planes.width != dw || self.planes.height != dh {
-            self.planes = blank_yuv(dw, dh);
+        if (out.width, out.height) != (dw, dh) || !src.is_whole() {
+            *out = blank_yuv(dw, dh);
         }
-        if src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) * 4 {
-            self.planes = blank_yuv(dw, dh);
-            return &self.planes;
+        if !src.is_whole() {
+            return;
         }
-        let (w, h, sw) = (dw as usize, dh as usize, src_w as usize);
-        if self.src_w != src_w || self.dst_w != dw {
-            self.src_w = src_w;
+        let (w, h) = (dw as usize, dh as usize);
+        let (sw, sh) = (src.width as usize, src.height as usize);
+        if self.src_w != src.width || self.dst_w != dw {
+            self.src_w = src.width;
             self.dst_w = dw;
             self.x_map.clear();
             if sw != w {
-                self.x_map.extend((0..w).map(|x| (x * sw / w).min(sw - 1)));
+                self.x_map.extend((0..w).map(|x| x * sw / w));
             }
         }
 
-        let (pixels, _) = src.as_chunks::<4>();
-        let planes = &mut self.planes;
+        let mut above = None;
         for dy in 0..h {
-            let sy = (dy * src_h as usize / h).min(src_h as usize - 1);
-            let line = &pixels[sy * sw..(sy + 1) * sw];
+            let sy = dy * sh / h;
+            let luma = dy * w..(dy + 1) * w;
+            let chroma = (dy % 2 == 0).then(|| dy / 2 * (w / 2)..(dy / 2 + 1) * (w / 2));
+            let repeats = above.replace(sy) == Some(sy);
+            if repeats {
+                out.y.copy_within((dy - 1) * w..dy * w, luma.start);
+            }
+            if repeats && chroma.is_none() {
+                continue;
+            }
+            let line = src.row(sy);
+            if sw < w {
+                self.stretch(line, &mut out.y[luma], repeats);
+                if let Some(c) = chroma {
+                    self.stretch_chroma(line, &mut out.u[c.clone()], &mut out.v[c]);
+                }
+                continue;
+            }
             let line = if self.x_map.is_empty() {
                 line
             } else {
@@ -117,13 +204,36 @@ impl BgraScaler {
                 self.row.extend(self.x_map.iter().map(|&x| line[x]));
                 &self.row
             };
-            luma_row(line, &mut planes.y[dy * w..(dy + 1) * w]);
-            if dy % 2 == 0 {
-                let c = dy / 2 * (w / 2)..(dy / 2 + 1) * (w / 2);
-                chroma_row(line, &mut planes.u[c.clone()], &mut planes.v[c]);
+            luma_row(line, &mut out.y[luma]);
+            if let Some(c) = chroma {
+                chroma_row(line, &mut out.u[c.clone()], &mut out.v[c]);
             }
         }
-        &self.planes
+    }
+
+    /// Converts before it repeats pixels: there are fewer of them then.
+    fn stretch(&mut self, line: &[[u8; 4]], out: &mut [u8], done: bool) {
+        if done {
+            return;
+        }
+        let [luma, ..] = &mut self.unstretched;
+        luma.resize(line.len(), 0);
+        luma_row(line, luma);
+        for (y, &x) in out.iter_mut().zip(&self.x_map) {
+            *y = luma[x];
+        }
+    }
+
+    fn stretch_chroma(&mut self, line: &[[u8; 4]], u_out: &mut [u8], v_out: &mut [u8]) {
+        let [_, us, vs] = &mut self.unstretched;
+        us.resize(line.len(), 0);
+        vs.resize(line.len(), 0);
+        for ((u, v), &pixel) in us.iter_mut().zip(vs.iter_mut()).zip(line) {
+            (*u, *v) = chroma(pixel);
+        }
+        for ((u, v), &x) in u_out.iter_mut().zip(v_out).zip(self.x_map.iter().step_by(2)) {
+            (*u, *v) = (us[x], vs[x]);
+        }
     }
 }
 
@@ -138,43 +248,17 @@ fn luma_row(line: &[[u8; 4]], out: &mut [u8]) {
 
 fn chroma_row(line: &[[u8; 4]], u_out: &mut [u8], v_out: &mut [u8]) {
     let (pairs, _) = line.as_chunks::<2>();
-    for ((u, v), &[[b, g, r, _], _]) in u_out.iter_mut().zip(v_out).zip(pairs) {
-        let (b, g, r) = (i16::from(b), i16::from(g), i16::from(r));
-        *u = (((112 * b - 87 * g - 25 * r + 128) >> 8) + 128) as u8;
-        *v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) as u8;
+    for ((u, v), &[pixel, _]) in u_out.iter_mut().zip(v_out).zip(pairs) {
+        (*u, *v) = chroma(pixel);
     }
 }
 
-/// Scales a BGRA frame into packed RGBA bytes for clip hover-scrubbing thumbnails.
-pub fn downscale_bgra_to_rgba(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return vec![0; (dst_w * dst_h * 4) as usize];
-    }
-    if src.len() < (src_w as usize) * (src_h as usize) * 4 {
-        return vec![0; (dst_w * dst_h * 4) as usize];
-    }
-
-    let mut out = Vec::with_capacity((dst_w * dst_h * 4) as usize);
-    let src_stride = (src_w as usize) * 4;
-    for dy in 0..dst_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h)) as usize;
-        let row = sy * src_stride;
-        for dx in 0..dst_w {
-            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w)) as usize;
-            let px = row + sx * 4;
-            out.push(src[px + 2]);
-            out.push(src[px + 1]);
-            out.push(src[px]);
-            out.push(255);
-        }
-    }
-    out
+#[inline(always)]
+fn chroma([b, g, r, _]: [u8; 4]) -> (u8, u8) {
+    let (b, g, r) = (i16::from(b), i16::from(g), i16::from(r));
+    let u = ((112 * b - 87 * g - 25 * r + 128) >> 8) + 128;
+    let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+    (u as u8, v as u8)
 }
 
 pub fn blank_yuv(width: u32, height: u32) -> YuvPlanes {
@@ -373,21 +457,31 @@ impl ScreenCapturer {
     /// graphics card gets the time in between to copy it: waiting for that copy right away would
     /// stall for as long as the game keeps the card busy.
     ///
+    /// The image is converted straight from the graphics card's copy to the size that `size` gives
+    /// for the size of the screen.
+    ///
     /// `Ok(None)` means the screen had not changed.
     pub fn capture(
         &mut self,
         target_hwnd: Option<isize>,
         wait: Duration,
-    ) -> Result<Option<Arc<BgraFrame>>, String> {
+        size: impl Fn(u32, u32) -> (u32, u32),
+    ) -> Result<Option<Arc<YuvPlanes>>, String> {
         #[cfg(windows)]
         {
-            self.win.capture(target_hwnd, wait)
+            self.win.capture(target_hwnd, wait, &size)
         }
         #[cfg(not(windows))]
         {
-            let _ = (target_hwnd, wait);
+            let _ = (target_hwnd, wait, size);
             Ok(None)
         }
+    }
+
+    /// Gives back the memory for pictures while nothing is captured.
+    pub fn pause(&mut self) {
+        #[cfg(windows)]
+        self.win.pause();
     }
 
     pub fn fallback_dimensions(&self, target_hwnd: Option<isize>) -> (u32, u32) {
@@ -450,7 +544,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::{HRESULT, Interface, PWSTR};
 
-    use super::{BgraFrame, VideoEncoder, YuvPlanes};
+    use super::{BgraScaler, BgraView, VideoEncoder, YuvPlanes};
     use crate::stats::{Repeating, stats};
 
     pub fn monitor_dimensions(target_hwnd: Option<isize>) -> (u32, u32) {
@@ -502,9 +596,10 @@ mod win {
         /// The copy in `staging[filling]` has not been read yet.
         copied: bool,
         /// The image a GDI capture took, for the next call.
-        gdi_frame: Option<Arc<BgraFrame>>,
+        gdi_frame: Option<Arc<YuvPlanes>>,
+        scaler: BgraScaler,
         /// Buffers of earlier frames, reused once nobody reads them any more.
-        spare: Vec<Arc<BgraFrame>>,
+        spare: Vec<Arc<YuvPlanes>>,
         active_monitor: isize,
         dxgi_broken_until_retry: u32,
         /// Why the fast way to capture does not work.
@@ -521,7 +616,8 @@ mod win {
             &mut self,
             target_hwnd: Option<isize>,
             wait: Duration,
-        ) -> Result<Option<Arc<BgraFrame>>, String> {
+            size: &dyn Fn(u32, u32) -> (u32, u32),
+        ) -> Result<Option<Arc<YuvPlanes>>, String> {
             let mon = target_monitor(target_hwnd);
             let mon_id = mon.0 as isize;
             if mon_id != self.active_monitor {
@@ -550,30 +646,50 @@ mod win {
                 Ok(())
             } else {
                 let started = Instant::now();
-                let frame = capture_gdi(target_hwnd);
+                let frame = capture_gdi(target_hwnd, |screen| {
+                    let to = size(screen.width, screen.height);
+                    self.convert(screen, to)
+                });
                 let mut counts = stats().video();
                 counts.slow_copies += 1;
                 counts.reading.add(started.elapsed());
-                frame.map(|f| self.gdi_frame = Some(Arc::new(f)))
+                frame.map(|f| self.gdi_frame = Some(f))
             };
 
             let earlier = match earlier_copy {
-                Some(index) => self.read_copy(index).map(Some),
+                Some(index) => self.read_copy(index, size).map(Some),
                 None => Ok(earlier_gdi),
             };
             gdi.and(earlier)
         }
 
-        /// A frame buffer nobody reads any more, or a new one.
-        fn blank_frame(&mut self, len: usize) -> Arc<BgraFrame> {
-            let free = self.spare.iter().position(|f| Arc::strong_count(f) == 1);
-            let mut frame = free.map_or_else(
-                || Arc::new(BgraFrame { width: 0, height: 0, data: Vec::new() }),
-                |i| self.spare.swap_remove(i),
-            );
-            if let Some(f) = Arc::get_mut(&mut frame) {
-                f.data.resize(len, 0);
+        /// Lets go of everything as large as a picture, and of what the graphics driver holds.
+        pub fn pause(&mut self) {
+            self.dupl = None;
+            self.ctx = None;
+            self.device = None;
+            self.staging = [None, None];
+            self.copied = false;
+            self.gdi_frame = None;
+            self.spare.clear();
+        }
+
+        /// Converts the screen into a buffer that nobody reads any more, or a new one.
+        fn convert(&mut self, screen: BgraView<'_>, size: (u32, u32)) -> Arc<YuvPlanes> {
+            let mut frame = None;
+            // One unused buffer is enough. More are left over when the encoder was behind.
+            self.spare.retain_mut(|f| {
+                let unused = Arc::get_mut(f).is_some();
+                if unused && frame.is_none() {
+                    frame = Some(std::mem::take(f));
+                }
+                !unused
+            });
+            let mut frame = frame.unwrap_or_default();
+            if let Some(out) = Arc::get_mut(&mut frame) {
+                self.scaler.convert(screen, size, out);
             }
+            self.spare.push(Arc::clone(&frame));
             frame
         }
 
@@ -716,7 +832,11 @@ mod win {
             Ok(())
         }
 
-        fn read_copy(&mut self, index: usize) -> Result<Arc<BgraFrame>, String> {
+        fn read_copy(
+            &mut self,
+            index: usize,
+            size: &dyn Fn(u32, u32) -> (u32, u32),
+        ) -> Result<Arc<YuvPlanes>, String> {
             let ctx = self.ctx.clone().ok_or("missing D3D11 context")?;
             let (texture, (width, height)) = self.staging[index]
                 .as_ref()
@@ -724,37 +844,31 @@ mod win {
                 .ok_or("missing staging texture")?;
             let started = Instant::now();
             let row_bytes = width as usize * 4;
-            let mut frame = self.blank_frame(row_bytes * height as usize);
-            let out = Arc::get_mut(&mut frame).ok_or("frame buffer is in use")?;
-            out.width = width;
-            out.height = height;
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             // SAFETY: Mapping staging texture for CPU read; paired with `Unmap`.
             unsafe { ctx.Map(&texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
                 .map_err(|e| format!("Context::Map: {e}"))?;
+            let ready = started.elapsed();
             let pitch = mapped.RowPitch as usize;
-            let usable = !mapped.pData.is_null() && pitch >= row_bytes;
-            if usable {
-                for (y, row) in out.data.chunks_exact_mut(row_bytes).enumerate() {
-                    // SAFETY: `mapped.pData` is non-null and valid for `height * pitch` bytes while
-                    // mapped, and `pitch >= row_bytes`.
-                    let src = unsafe {
-                        std::slice::from_raw_parts((mapped.pData as *const u8).add(y * pitch), row_bytes)
-                    };
-                    row.copy_from_slice(src);
-                }
-            }
+            let usable = !mapped.pData.is_null() && pitch >= row_bytes && height > 0;
+            let frame = usable.then(|| {
+                // SAFETY: `mapped.pData` is non-null and valid for `height` rows of `pitch` bytes
+                // while mapped, of which the last may end after its pixels.
+                let data = unsafe {
+                    std::slice::from_raw_parts(
+                        mapped.pData as *const u8,
+                        pitch * (height as usize - 1) + row_bytes,
+                    )
+                };
+                self.convert(BgraView { width, height, pitch, data }, size(width, height))
+            });
             // SAFETY: Paired with `Map` above.
             unsafe { ctx.Unmap(&texture, 0) };
-            if !usable {
-                return Err("DXGI staging map returned invalid pointer or pitch".to_owned());
-            }
-            stats().video().reading.add(started.elapsed());
-            if self.spare.len() < 8 {
-                self.spare.push(Arc::clone(&frame));
-            }
-            Ok(frame)
+            let mut counts = stats().video();
+            counts.reading.add(ready);
+            counts.converting.add(started.elapsed() - ready);
+            frame.ok_or_else(|| "DXGI staging map returned invalid pointer or pitch".to_owned())
         }
     }
 
@@ -791,7 +905,11 @@ mod win {
         }
     }
 
-    fn capture_gdi(target_hwnd: Option<isize>) -> Result<BgraFrame, String> {
+    /// Copies the screen with the oldest way that Windows has and shows it to `look`.
+    fn capture_gdi<T>(
+        target_hwnd: Option<isize>,
+        look: impl FnOnce(BgraView<'_>) -> T,
+    ) -> Result<T, String> {
         let rect = target_monitor_rect(target_hwnd);
         let width = (rect.right - rect.left).max(2);
         let height = (rect.bottom - rect.top).max(2);
@@ -858,11 +976,12 @@ mod win {
         let out = if blt_ok.is_ok() && !bits.is_null() {
             // SAFETY: `CreateDIBSection` allocates exact `width * height * 4` writable pixel bytes.
             let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
-            Ok(BgraFrame {
+            Ok(look(BgraView {
                 width: width as u32,
                 height: height as u32,
-                data: slice.to_vec(),
-            })
+                pitch: width as usize * 4,
+                data: slice,
+            }))
         } else {
             Err("GDI BitBlt failed".to_owned())
         };
@@ -923,7 +1042,6 @@ mod win {
         height: u32,
         sps: Vec<u8>,
         pps: Vec<u8>,
-        nv12_buf: Vec<u8>,
         out_buf_size: u32,
         provides_samples: bool,
         _com_mf: ComMfScope,
@@ -1028,7 +1146,6 @@ mod win {
                 height,
                 sps: Vec::new(),
                 pps: Vec::new(),
-                nv12_buf: vec![0u8; (width as usize * height as usize * 3) / 2],
                 out_buf_size,
                 provides_samples,
                 _com_mf: com_mf,
@@ -1135,27 +1252,35 @@ mod win {
             duration_ticks: u32,
         ) -> Result<Vec<EncodedVideoPacket>, String> {
             let y_len = (self.width as usize) * (self.height as usize);
-            self.nv12_buf[..y_len].copy_from_slice(&yuv.y[..y_len]);
-            let uv_dst = &mut self.nv12_buf[y_len..];
-            for i in 0..(y_len / 4) {
-                uv_dst[i * 2] = yuv.u[i];
-                uv_dst[i * 2 + 1] = yuv.v[i];
+            let len = y_len + y_len / 2;
+            if yuv.y.len() < y_len || yuv.u.len() < y_len / 4 || yuv.v.len() < y_len / 4 {
+                return Err("the picture is smaller than the encoder's size".to_owned());
             }
 
             // SAFETY: Creating Media Foundation input sample and buffer.
             let sample = unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample: {e}"))?;
             // SAFETY: Allocating NV12 input buffer.
-            let buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }
+            let buf = unsafe { MFCreateMemoryBuffer(len as u32) }
                 .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
 
             let mut dst_ptr: *mut u8 = ptr::null_mut();
             // SAFETY: Locking newly created buffer; paired with `Unlock`.
             unsafe { buf.Lock(&mut dst_ptr, None, None) }.map_err(|e| format!("Lock: {e}"))?;
-            // SAFETY: Buffer allocated with exact `self.nv12_buf.len()` bytes.
+            if dst_ptr.is_null() {
+                return Err("Lock: no memory".to_owned());
+            }
+            // SAFETY: The locked buffer was allocated with `len` bytes, which are only used here.
+            let nv12 = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
+            let (luma, chroma) = nv12.split_at_mut(y_len);
+            luma.copy_from_slice(&yuv.y[..y_len]);
+            for ((uv, &u), &v) in chroma.as_chunks_mut::<2>().0.iter_mut().zip(&yuv.u).zip(&yuv.v) {
+                *uv = [u, v];
+            }
+            // SAFETY: Paired with `Lock`, after which `nv12` is not used any more. The rest are
+            // calls on interfaces made above.
             unsafe {
-                ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
                 buf.Unlock().map_err(|e| format!("Unlock: {e}"))?;
-                buf.SetCurrentLength(self.nv12_buf.len() as u32)
+                buf.SetCurrentLength(len as u32)
                     .map_err(|e| format!("SetCurrentLength: {e}"))?;
                 sample.AddBuffer(&buf).map_err(|e| format!("AddBuffer: {e}"))?;
                 let pts_100ns = (pts_ticks * 1000) / 9;
@@ -1300,7 +1425,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{BgraScaler, CraftH264Encoder, VideoEncoder, downscale_bgra_to_rgba};
+    use super::{BgraScaler, BgraView, CraftH264Encoder, VideoEncoder, YuvPlanes};
 
     #[cfg(windows)]
     #[test]
@@ -1323,17 +1448,81 @@ mod tests {
         assert!(packets.is_sorted_by_key(|p| p.pts_ticks), "pictures come out in the order shown");
     }
 
+    fn view(data: &[u8], width: u32, height: u32) -> BgraView<'_> {
+        BgraView { width, height, pitch: data.len() / height as usize, data }
+    }
+
+    fn converted(data: &[u8], (width, height): (u32, u32), to: (u32, u32)) -> YuvPlanes {
+        let mut out = YuvPlanes::default();
+        BgraScaler::default().convert(view(data, width, height), to, &mut out);
+        out
+    }
+
     #[test]
     fn colors_convert_to_bt709_video_range() {
-        let mut scaler = BgraScaler::default();
-        let mut yuv = |b: u8, g: u8, r: u8| {
-            let p = scaler.convert(&[b, g, r, 255].repeat(16), 4, 4, 4, 4);
+        let yuv = |b: u8, g: u8, r: u8| {
+            let p = converted(&[b, g, r, 255].repeat(16), (4, 4), (4, 4));
             [p.y[5], p.u[1], p.v[1]]
         };
         assert_eq!(yuv(0, 0, 0), [16, 128, 128]);
         assert_eq!(yuv(255, 255, 255), [235, 128, 128]);
         assert_eq!(yuv(0, 0, 255), [63, 103, 240]);
         assert_eq!(yuv(255, 0, 0), [32, 240, 118]);
+    }
+
+    /// Every size takes its pixels from the same places, whichever way it is computed.
+    #[test]
+    fn scaling_takes_the_nearest_pixel_and_skips_the_end_of_rows() {
+        let (sw, sh) = (90u32, 60u32);
+        let pitch = sw as usize * 4 + 24;
+        let mut data = vec![255u8; pitch * sh as usize];
+        for y in 0..sh as usize {
+            for x in 0..sw as usize {
+                let pixel = [(x * 2) as u8, (y * 4) as u8, (x + y) as u8, 0];
+                data[y * pitch + x * 4..][..4].copy_from_slice(&pixel);
+            }
+        }
+        let mut scaler = BgraScaler::default();
+        let mut out = YuvPlanes::default();
+        for (w, h) in [(90, 60), (44, 30), (134, 90), (180, 60), (90, 120), (60, 80), (90, 60)] {
+            scaler.convert(view(&data, sw, sh), (w, h), &mut out);
+            assert_eq!((out.width, out.height), (w, h));
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * sh / h) as usize * pitch + (x * sw / w) as usize * 4;
+                    let one = converted(&data[at..at + 4].repeat(4), (2, 2), (2, 2));
+                    assert_eq!(out.y[(y * w + x) as usize], one.y[0], "luma at {x},{y} of {w}x{h}");
+                    if x % 2 == 0 && y % 2 == 0 {
+                        let c = (y / 2 * (w / 2) + x / 2) as usize;
+                        assert_eq!((out.u[c], out.v[c]), (one.u[0], one.v[0]), "color at {x},{y} of {w}x{h}");
+                    }
+                }
+            }
+        }
+        // A picture with rows missing becomes black.
+        scaler.convert(view(&data[..pitch * 30], sw, 30), (90, 60), &mut out);
+        assert!(out.y.iter().any(|&y| y != 16));
+        scaler.convert(BgraView { height: 60, ..view(&data[..pitch * 30], sw, 30) }, (90, 60), &mut out);
+        assert!(out.y.iter().all(|&y| y == 16));
+    }
+
+    #[test]
+    fn a_still_has_the_colors_and_shape_of_the_screen() {
+        // The left half red, the right half light blue, on an ultrawide screen.
+        let row: Vec<u8> = [0, 0, 255, 255].repeat(172).into_iter().chain([240, 200, 40, 255].repeat(172)).collect();
+        let planes = converted(&row.repeat(144), (344, 144), (3440, 1440));
+        let (w, h, rgb) = planes.still(640, 360);
+        assert_eq!((w, h, rgb.len()), (640, 268, 640 * 268 * 3));
+        let close = |at: usize, color: [u8; 3]| {
+            rgb[at * 3..][..3].iter().zip(color).all(|(&a, b)| a.abs_diff(b) <= 3)
+        };
+        assert!(close(640 * 100 + 50, [255, 0, 0]), "{:?}", &rgb[(640 * 100 + 50) * 3..][..3]);
+        assert!(close(640 * 200 + 600, [40, 200, 240]));
+
+        let small = planes.resized(1280, 720);
+        assert_eq!((small.y.len(), small.u.len()), (1280 * 720, 640 * 360));
+        assert_eq!((small.y[0], small.u[0], small.v[0]), (planes.y[0], planes.u[0], planes.v[0]));
+        assert_eq!(small.y.last(), planes.y.last());
     }
 
     #[test]
@@ -1351,13 +1540,8 @@ mod tests {
             }
         }
 
-        let mut scaler = BgraScaler::default();
-        let yuv = scaler.convert(&bgra, src_w, src_h, 128, 72).clone();
+        let yuv = converted(&bgra, (src_w, src_h), (128, 72));
         assert_eq!(yuv.y.len(), 128 * 72);
-
-        let rgba = downscale_bgra_to_rgba(&bgra, src_w, src_h, 64, 36);
-        assert_eq!(rgba.len(), 64 * 36 * 4);
-        assert_eq!(rgba[0], 200);
 
         let mut enc = CraftH264Encoder::new(128, 72, 30, 4_000).expect("init craft h264");
         let mut pkts = enc.encode_yuv(&yuv, 0, 3_000).expect("encode frame 0");

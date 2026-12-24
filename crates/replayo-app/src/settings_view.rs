@@ -244,6 +244,32 @@ fn show_video_capture_card(ui: &mut Ui, settings: &mut ReplayoSettings) -> bool 
                 });
                 ui.end_row();
 
+                ui.label(RichText::new("Replay Buffer").color(pal.text_secondary));
+                ui.vertical(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut settings.capture.buffer_in_memory,
+                            "Keep the replay buffer in RAM",
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    let (note, color) = if settings.capture.buffer_in_memory {
+                        let mb = settings.capture.buffer_memory_mb();
+                        (format!("Higher RAM usage: about {mb} MB with these settings."), pal.accent_amber)
+                    } else {
+                        (
+                            "Off: Replayo keeps the last moments in a temporary file, which uses \
+                             little RAM."
+                                .to_owned(),
+                            pal.text_muted,
+                        )
+                    };
+                    ui.label(RichText::new(note).size(12.5).color(color));
+                });
+                ui.end_row();
+
                 ui.label(RichText::new("Capture Behavior").color(pal.text_secondary));
                 ui.vertical(|ui| {
                     if ui
