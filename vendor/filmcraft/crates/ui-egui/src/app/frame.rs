@@ -290,7 +290,7 @@ impl FilmcraftApp {
     pub(super) fn error_window(&mut self, ui: &mut egui::Ui) {
         let Some(msg) = self.ui_error.clone() else { return };
         let mut prompt = Prompt::new(
-            tl!("FilmCraft hit an error").to_string(),
+            tl!("Video Editor hit an error").to_string(),
             tl!("Something went wrong while drawing the window. Your project is still open; save it to be safe.").to_string(),
         )
         .paragraph(msg)

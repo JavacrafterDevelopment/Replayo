@@ -139,7 +139,7 @@ impl ItemSource<String> for Rows<'_> {}
 /// The Type column's text.
 fn kind_text(row: &RecentProject) -> String {
     match row.extension.as_str() {
-        "fcproj" => tl!("FilmCraft Project").to_string(),
+        "fcproj" => tl!("Video Editor Project").to_string(),
         "" => tl!("Project").to_string(),
         ext => tlf!("{ext} Project", ext = ext.to_uppercase()),
     }

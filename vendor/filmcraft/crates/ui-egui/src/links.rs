@@ -34,8 +34,8 @@ pub const LINED_SCRIPT_HELP: &str = "https://github.com/storytold/filmcraft/blob
 pub const ALL: [(&str, &str, &str); 5] = [
     ("help.discord", "Join the ArtCraft Discord…", DISCORD),
     ("help.website", "ArtCraft Website", WEBSITE),
-    ("help.appPage", "FilmCraft on getartcraft.com", APP_PAGE),
-    ("help.github", "FilmCraft on GitHub", GITHUB),
+    ("help.appPage", "Video Editor on getartcraft.com", APP_PAGE),
+    ("help.github", "Video Editor on GitHub", GITHUB),
     ("help.reportIssue", "Report an Issue…", ISSUES),
 ];
 
@@ -51,20 +51,31 @@ pub fn url_for(command: &str) -> Option<&'static str> {
     ALL.iter().find(|(id, _, _)| *id == command).map(|(_, _, u)| *u)
 }
 
+/// Whether `url` spells out the editor's former name ([`APP`]), which the interface no longer shows.
+fn has_former_name(url: &str) -> bool {
+    url.contains(APP)
+}
+
+/// The status once a link was sent to the web browser: its address, unless that has the editor's former name.
+pub fn opened_status(url: &str) -> String {
+    if has_former_name(url) { tl!("Opened in your web browser").to_string() } else { tlf!("Opened {url}", url = url) }
+}
+
 /// What a Help menu item does, shown when the pointer rests on it: just the address a link opens
-/// in the web browser, or what an item that stays inside FilmCraft does.
+/// in the web browser (unless that has the editor's former name), or what an item that stays inside
+/// the editor does.
 pub fn menu_hint(command: &str) -> Option<String> {
     let url = if command == "help.filmcraftHelp" { Some(crate::panels::keyboard::HELP_URL) } else { url_for(command) };
     if let Some(url) = url {
-        return Some(url.to_string());
+        return Some(if has_former_name(url) { tl!("Opens in your web browser.").to_string() } else { url.to_string() });
     }
     Some(
         match command {
             "help.revealLogFiles" => tl!("Saves this session's log and shows it in your file manager."),
             "help.systemCompatibilityReport" => tl!("Shows a report on this computer."),
             "help.systemInfo" => tl!("Shows this computer's details to copy into a bug report."),
-            "app.about" => tl!("Shows the version, community links and credits in a FilmCraft window."),
-            "app.checkForUpdates" => tl!("Looks for a newer FilmCraft release and offers to update."),
+            "app.about" => tl!("Shows the version, community links and credits in a Video Editor window."),
+            "app.checkForUpdates" => tl!("Looks for a newer Video Editor release and offers to update."),
             _ => return None,
         }
         .to_string(),
@@ -104,7 +115,7 @@ fn route_failures(app: &mut crate::FilmcraftApp, failures: Vec<(OpenRequest, Str
             OpenRequest::Url { url, .. } => {
                 log::warn!("can't open {url} in the browser: {error}");
                 // the click said it opened the link before the browser was asked: that is withdrawn
-                if app.ui.status == tlf!("Opened {url}", url = url.as_str()) {
+                if app.ui.status == opened_status(&url) {
                     app.ui.status.clear();
                 }
                 app.ui.failed_link = Some(FailedLink { url, error });
@@ -298,14 +309,16 @@ mod tests {
         let mut rows = Vec::new();
         items(&help.children, &mut rows);
         assert!(rows.len() >= ALL.len() + 3, "{rows:?}");
-        // Links show just their address; the other Help rows say what they do instead.
+        // Links show just their address, unless it has the editor's former name; the other Help rows say what they do.
         for (id, _, url) in ALL {
-            assert!(rows.iter().any(|(row, tip)| row == id && tip.as_deref() == Some(url)), "{id} in {rows:?}");
+            let hint = if url.contains(APP) { "Opens in your web browser." } else { url };
+            assert!(rows.iter().any(|(row, tip)| row == id && tip.as_deref() == Some(hint)), "{id} in {rows:?}");
         }
         for (id, tip) in &rows {
             let tip = tip.as_deref().unwrap_or_else(|| panic!("{id} has no hover hint"));
-            let link = url_for(id).is_some() || id == "help.filmcraftHelp";
+            let link = url_for(id).is_some_and(|url| !url.contains(APP));
             assert_eq!(tip.starts_with("https://"), link, "{id}: {tip}");
+            assert!(!tip.to_lowercase().contains(APP), "{id}: {tip}");
         }
         assert_eq!(menu_hint("edit.undo"), None);
     }

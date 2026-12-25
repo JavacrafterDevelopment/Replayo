@@ -13,10 +13,12 @@ mod filmcraft_audio_in;
 mod filmcraft_host;
 mod job_log;
 mod log_file;
+mod previews;
 mod recording_encoder;
 mod settings_view;
 mod startup;
 mod theme;
+mod window_motion;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -49,6 +51,7 @@ use crate::editor_view::{EditorAction, EditorHostState, load_clip_into_filmcraft
 use crate::filmcraft_host::{FilmcraftHost, Opened, limit_decoder_memory};
 use crate::settings_view::{SettingsAction, SettingsViewState, show_settings_view};
 use crate::theme::{apply_theme_preference, format_duration, install_replayo_themes, palette};
+use crate::window_motion::WindowMotion;
 
 /// How often a running Replayo looks for updates.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
@@ -128,6 +131,7 @@ struct ReplayoApp {
     logged_settings: BTreeMap<String, String>,
     /// When the frame that is being made was begun.
     frame_started: Instant,
+    motion: WindowMotion,
     /// The start window, until this one has painted something.
     splash: SharedSplash,
     settings: ReplayoSettings,
@@ -341,6 +345,8 @@ fn build_native_options(mode: Mode) -> eframe::NativeOptions {
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_desc(adapter);
             desc.required_features |= filmcraft_gpu::optional_features(adapter);
+            // wgpu's own choice reserves hundreds of megabytes ahead, for games.
+            desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
             desc
         });
     }
@@ -371,6 +377,9 @@ fn create_replayo_app(
     started_with: StartedWith,
 ) -> ReplayoApp {
     install_replayo_themes(&cc.egui_ctx, settings.theme);
+    window_motion::draw_nothing_for_moves(&cc.egui_ctx);
+    #[cfg(windows)]
+    window_motion::keep_picture_while_dragged(cc);
 
     let wake = cc.egui_ctx.clone();
     let (files_service, panels) =
@@ -419,8 +428,8 @@ fn create_replayo_app(
         root: settings.clips_root(),
         clips: Vec::new(),
     };
-    let capture = CaptureController::start(settings.clone());
     recording_encoder::offer(&settings);
+    let capture = CaptureController::start(settings.clone());
     let studio_state = CaptureStudioState {
         visible_windows: Vec::new(),
         input_devices: Vec::new(),
@@ -458,6 +467,7 @@ fn create_replayo_app(
         logged_tab: None,
         logged_settings,
         frame_started: Instant::now(),
+        motion: WindowMotion::default(),
         splash,
         settings,
         library,
@@ -540,6 +550,7 @@ impl eframe::App for ReplayoApp {
         if let Some(editor) = self.filmcraft.opened() {
             editor.embedded_logic(ctx);
         }
+        self.filmcraft.rest_when_away(self.tab == AppTab::Editor);
         self.poll_startup_scan();
         self.process_capture_events();
         self.process_update_state(ctx);
@@ -551,8 +562,7 @@ impl eframe::App for ReplayoApp {
             *splash = None;
         }
         craft::ui::shell::embed::logic(ctx, || craft::ui::shell::embed::CloseDecision::Close);
-        // Keep subtle UI animation responsive while recording/monitoring meters.
-        ctx.request_repaint_after(Duration::from_millis(66));
+        self.motion.request_live_refresh(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -676,7 +686,7 @@ impl ReplayoApp {
             self.editor_notice_shown = true;
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("Opening FilmCraft Editor...")
+                    RichText::new("Opening Video Editor...")
                         .size(16.0)
                         .color(palette(ui.ctx()).text_secondary),
                 );
@@ -689,8 +699,8 @@ impl ReplayoApp {
         {
             self.save_settings();
             self.show_toast(ToastNotice {
-                message: "Replayo closed last time while FilmCraft was starting your graphics \
-                          card, so FilmCraft now runs without it. You can turn it back on in \
+                message: "Replayo closed last time while the Video Editor was starting your graphics \
+                          card, so the Video Editor now runs without it. You can turn it back on in \
                           Settings."
                     .to_owned(),
                 clip_to_open: None,
@@ -709,7 +719,7 @@ impl ReplayoApp {
         {
             self.tab = AppTab::Dashboard;
             self.show_toast(ToastNotice {
-                message: format!("Could not open clip in FilmCraft: {err}"),
+                message: format!("Could not open clip in the Video Editor: {err}"),
                 clip_to_open: None,
                 expires_at: Instant::now() + Duration::from_secs(7),
                 is_error: true,
@@ -814,7 +824,7 @@ impl ReplayoApp {
             return;
         }
         if self.filmcraft.is_exporting() {
-            self.show_error("FilmCraft is still exporting. Update when it has finished.".to_owned());
+            self.show_error("The Video Editor is still exporting. Update when it has finished.".to_owned());
             return;
         }
         if self.filmcraft.has_unsaved_changes()
@@ -822,7 +832,7 @@ impl ReplayoApp {
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Update Replayo")
                 .set_description(
-                    "The project in FilmCraft has changes that are not saved. Update without \
+                    "The project in the Video Editor has changes that are not saved. Update without \
                      saving them?",
                 )
                 .set_buttons(rfd::MessageButtons::YesNo)
@@ -890,7 +900,7 @@ impl ReplayoApp {
         for (tab, label) in [
             (AppTab::Dashboard, "Clips & Library"),
             (AppTab::Studio, "Capture Studio"),
-            (AppTab::Editor, "FilmCraft Editor"),
+            (AppTab::Editor, "Video Editor"),
             (AppTab::Settings, "Settings"),
         ] {
             let active = self.tab == tab;
@@ -1056,7 +1066,7 @@ impl ReplayoApp {
                             && ui
                                 .add(
                                     Button::new(
-                                        RichText::new("Edit in FilmCraft")
+                                        RichText::new("Edit in Video Editor")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -1151,7 +1161,7 @@ impl ReplayoApp {
                     let _ = std::fs::create_dir_all(&projects_dir);
                     if let Some(path) = rfd::FileDialog::new()
                         .set_directory(&projects_dir)
-                        .add_filter("FilmCraft Project", &["fcproj"])
+                        .add_filter("Video Editor Project", &["fcproj"])
                         .set_file_name("replayo-edit.fcproj")
                         .save_file()
                     {

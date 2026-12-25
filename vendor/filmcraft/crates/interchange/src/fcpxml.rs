@@ -1230,7 +1230,7 @@ impl Exp<'_, '_> {
                 }
                 s.push_str(&format!("</{tag}>"));
             }
-            self.report.info(format!("effect \"{n}\" written as an FCPXML filter reference (FilmCraft-specific)"));
+            self.report.info(format!("effect \"{n}\" written as an FCPXML filter reference (Video Editor-specific)"));
             children.push(s);
         }
         if !primary || kind == TrackKind::Audio {

@@ -5,7 +5,7 @@
 # Core menu coverage; other interface strings fall back to English.
 @id	language.name	Українська
 
-	About FilmCraft	Про FilmCraft
+	About Video Editor	Про Video Editor
 	Add Audio Submix Track	Додати доріжку підміксу аудіо
 	Add Caption at Playhead	Додати субтитр у позиції курсора відтворення
 	Add Chapter Marker…	Додати маркер розділу…
@@ -127,9 +127,9 @@
 	File	Файл
 	File…	Файл…
 	Fill frame	Заповнити кадр
-	FilmCraft Help…	Довідка FilmCraft…
-	FilmCraft on GitHub	FilmCraft на GitHub
-	FilmCraft on getartcraft.com	FilmCraft на getartcraft.com
+	Video Editor Help…	Довідка Video Editor…
+	Video Editor on GitHub	Video Editor на GitHub
+	Video Editor on getartcraft.com	Video Editor на getartcraft.com
 	Find Next	Знайти далі
 	Find…	Знайти…
 	Fit	Умістити
@@ -300,7 +300,7 @@
 	Select Previous Graphic	Вибрати попередній графічний елемент
 	Select Previous Layer	Вибрати попередній шар
 	Selection Follows Playhead	Виділення слідує за курсором відтворення
-	Selection as FilmCraft Project…	Виділення як проєкт FilmCraft…
+	Selection as Video Editor Project…	Виділення як проєкт Video Editor…
 	Selection…	Виділення…
 	Send Backward	Перемістити назад
 	Send to Back	На задній план

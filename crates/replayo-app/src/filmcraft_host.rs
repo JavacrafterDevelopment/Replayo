@@ -7,7 +7,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use craft::dialogs::service::FilePanels;
 use eframe::egui_wgpu::RenderState;
@@ -15,6 +15,7 @@ use filmcraft_engine::Session;
 use filmcraft_engine::autosave::AutosaveConfig;
 use filmcraft_engine::settings::MemoryPrefs;
 use filmcraft_ui_egui::FilmcraftApp;
+use replayo_core::filmstrip::free_decoders;
 use replayo_core::settings::{ReplayoSettings, ThemePreference, app_data_dir, exports_dir};
 
 use crate::editor_graphics::{self, Prepared, StartMark};
@@ -29,6 +30,8 @@ use crate::{
 const DECODED_VIDEO_BUDGET: usize = 384 << 20;
 /// Composited monitor frames FilmCraft may cache, in place of its 768 MB default.
 const MONITOR_CACHE_MB: u32 = 256;
+/// How long the editor keeps its caches after another page was opened, for a quick look elsewhere.
+const REST_AFTER: Duration = Duration::from_secs(5);
 
 /// Applies the decoder cache limit, which clip preview generation shares with the editor.
 pub fn limit_decoder_memory() {
@@ -45,6 +48,9 @@ pub struct FilmcraftHost {
     /// The editor may use the graphics card in this run.
     uses_graphics: bool,
     jobs: JobLog,
+    /// Since when another page is shown, and whether the editor's caches were freed since.
+    away: Option<Instant>,
+    resting: bool,
 }
 
 /// What the first visit to the editor found out.
@@ -65,6 +71,8 @@ impl FilmcraftHost {
             graphics_mark: StartMark::new(app_data_dir().join("editor-graphics-start")),
             uses_graphics: false,
             jobs: JobLog::default(),
+            away: None,
+            resting: false,
         }
     }
 
@@ -148,6 +156,26 @@ impl FilmcraftHost {
             };
             app.session.export_queue.is_active() || app.session.jobs.iter().any(running)
         })
+    }
+
+    /// Frees the editor's caches once the user has been on another page for a moment and nothing
+    /// plays or exports. The project stays open; the caches fill again when it is shown.
+    pub fn rest_when_away(&mut self, on_screen: bool) {
+        if on_screen || self.app.is_none() {
+            self.away = None;
+            self.resting = false;
+            return;
+        }
+        let away = *self.away.get_or_insert_with(Instant::now);
+        if self.resting || away.elapsed() < REST_AFTER || self.is_exporting() {
+            return;
+        }
+        self.resting = self.opened().is_some_and(FilmcraftApp::embedded_free_frames);
+        if self.resting {
+            filmcraft_export::release_idle_renderers();
+            free_decoders();
+            log::info!("FilmCraft is not on screen and freed its caches");
+        }
     }
 
     pub fn has_unsaved_changes(&mut self) -> bool {

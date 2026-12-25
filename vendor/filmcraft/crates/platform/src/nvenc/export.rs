@@ -277,6 +277,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
         level: if wide { None } else { s.h264_level },
         sar: s.pixel_aspect,
         bframes: true,
+        buffers: None,
     })
 }
 

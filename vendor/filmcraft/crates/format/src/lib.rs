@@ -111,6 +111,11 @@ pub fn encode_with_view(project: &Project, view: Option<&ProjectView>, pretty: b
     craft_fcproj_format::encode(project, view, generator(), pretty)
 }
 
+/// What to show for `error`. The shared crate words some of its errors with the editor's former name.
+pub fn error_text(error: &FormatError) -> String {
+    error.to_string().replace("FilmCraft", "Video Editor")
+}
+
 /// Read a project file (any supported schema).
 pub fn decode(bytes: &[u8]) -> Result<Loaded, FormatError> {
     if bytes.len() as u64 > MAX_PROJECT_BYTES {
@@ -681,7 +686,7 @@ mod tests {
         v["schema_version"] = Value::from(SCHEMA_VERSION + 1);
         let e = decode(&serde_json::to_vec(&v).unwrap()).unwrap_err();
         assert!(matches!(e, FormatError::TooNew { .. }));
-        assert!(e.to_string().contains("newer version of FilmCraft"), "{e}");
+        assert!(error_text(&e).contains("newer version of Video Editor"), "{e}");
     }
 
     #[test]

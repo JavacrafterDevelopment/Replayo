@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Core models, settings, game detection rules, clip library, WAV/MP4 muxing, filmstrip extraction, and FilmCraft multi-track bundle integration for Replayo."
+description = "Core models, settings, game detection rules, clip library, WAV/MP4 muxing, filmstrip extraction, and Video Editor multi-track bundle integration for Replayo."
 
 [lints]
 workspace = true

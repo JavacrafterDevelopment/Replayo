@@ -189,7 +189,7 @@ jobs:
             -ZipPath $zip `
             -MsiPath $msi `
             -Channel $ch `
-            -Notes "Automated Replayo v$ver build (Portable Zip + MSI + separated multi-track FilmCraft editor)." `
+            -Notes "Automated Replayo v$ver build (Portable Zip + MSI + separated multi-track Video Editor)." `
             -OutPath "update.json" `
             -ExistingUpdateJson $existing
 

@@ -91,6 +91,15 @@ impl StreamingWavWriter {
         Ok(())
     }
 
+    /// Writes samples that are 16-bit already.
+    pub fn write_stereo_i16(&mut self, interleaved_lr: &[i16]) -> Result<(), String> {
+        for s in interleaved_lr {
+            self.writer.write_all(&s.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        self.data_bytes += (interleaved_lr.len() * 2) as u64;
+        Ok(())
+    }
+
     pub fn finish(mut self) -> Result<(), String> {
         self.writer.flush().map_err(|e| e.to_string())?;
         let data_u32 = self.data_bytes.min(u64::from(u32::MAX - 36)) as u32;
@@ -145,4 +154,9 @@ pub fn mix_stems_stereo(stems: &[(&[f32], f32)], target_frames: usize) -> Vec<f3
 /// Simple true-zero-crossing check to measure whether a WAV buffer actually contains non-silent audio.
 pub fn has_audible_signal(interleaved_lr: &[f32]) -> bool {
     interleaved_lr.iter().any(|&s| s.abs() > 0.0005)
+}
+
+/// [`has_audible_signal`] for 16-bit samples.
+pub fn has_audible_i16(interleaved_lr: &[i16]) -> bool {
+    interleaved_lr.iter().any(|s| s.unsigned_abs() > 16)
 }

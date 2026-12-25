@@ -501,7 +501,7 @@ mod tests {
         session.execute("file.openDemoProject", json!({})).unwrap();
         let ctx = egui::Context::default();
         // jobs run as they are submitted, so a pass's comparison has finished before the next pump
-        craft::host::Host::builder(craft::host::AppInfo { id: "filmcraft", name: "FilmCraft", version: "0" })
+        craft::host::Host::builder(craft::host::AppInfo { id: "filmcraft", name: "Video Editor", version: "0" })
             .jobs(Arc::new(craft::host::InlineJobs))
             .install(&ctx);
         let (first, item, start, source_in, duration) = {

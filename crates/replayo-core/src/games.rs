@@ -71,6 +71,12 @@ const IGNORED_EXES: &[&str] = &[
     "applicationframehost.exe",
     "taskmgr.exe",
     "lockapp.exe",
+    "textinputhost.exe",
+    "screenclippinghost.exe",
+    "snippingtool.exe",
+    "gamebar.exe",
+    "nvidia overlay.exe",
+    "nvidia share.exe",
     "discord.exe",
     "discordptb.exe",
     "discordcanary.exe",
@@ -294,6 +300,24 @@ mod tests {
             &[],
         )
         .is_none());
+    }
+
+    #[test]
+    fn windows_own_overlays_are_not_games_unless_the_user_says_so() {
+        let classify = |exe: &str, title: &str, rules: &[CustomGameRule]| {
+            classify_process(exe, "", title, 18152, true, (3840, 2160), rules)
+        };
+        assert!(classify("TextInputHost.exe", "Windows Input Experience", &[]).is_none());
+        assert!(classify("SnippingTool.exe", "Snipping Tool Overlay", &[]).is_none());
+        assert!(classify("NVIDIA Overlay.exe", "NVIDIA GeForce Overlay", &[]).is_none());
+        assert_eq!(classify("NewGame.exe", "New Game", &[]).unwrap().name, "New Game");
+
+        let rule = CustomGameRule {
+            name: "Mine".into(),
+            exe_name: "TextInputHost.exe".into(),
+            ignore: false,
+        };
+        assert_eq!(classify("TextInputHost.exe", "", &[rule]).unwrap().name, "Mine");
     }
 
     #[test]

@@ -143,7 +143,12 @@ impl ClipEntry {
 
     /// Where the still picture shown on the clip's card is kept.
     pub fn poster_path(&self) -> PathBuf {
-        self.filmstrip_path.with_extension("poster.jpg")
+        Self::poster_path_for(&self.filmstrip_path)
+    }
+
+    /// Where the still picture of the clip with this filmstrip is kept.
+    pub fn poster_path_for(filmstrip_path: &Path) -> PathBuf {
+        filmstrip_path.with_extension("poster.jpg")
     }
 
     pub fn formatted_duration(&self) -> String {

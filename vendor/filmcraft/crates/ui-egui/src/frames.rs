@@ -811,6 +811,16 @@ impl FrameServer {
         }
     }
 
+    /// Drop every finished frame, also those on screen. They are rendered again when asked for.
+    pub fn drop_finished(&self) {
+        let mut c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let dropped = std::mem::take(&mut c.map);
+        c.bytes = 0;
+        // freed after the lock: giving back hundreds of megabytes takes a moment
+        drop(c);
+        drop(dropped);
+    }
+
     /// (bytes cached, budget).
     pub fn cache_usage(&self) -> (usize, usize) {
         let c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);

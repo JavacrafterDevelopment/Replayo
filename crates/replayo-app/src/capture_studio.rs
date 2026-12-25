@@ -2,7 +2,9 @@
 //! gauge, plain full-session recording toggle, and live multi-track audio mixer that only lists
 //! external apps (such as open games or Discord) when they are actually running on your PC.
 
-use egui::{Button, Color32, CornerRadius, RichText, ScrollArea, Slider, Stroke, Ui};
+use egui::{
+    Align, Button, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Stroke, Ui, Vec2,
+};
 use replayo_capture::{CaptureMode, CaptureStatus};
 use replayo_capture::game_detect::RunningWindow;
 use replayo_core::settings::ReplayoSettings;
@@ -84,7 +86,7 @@ fn show_target_and_buffer_col(
         ui.add_space(8.0);
 
         if let Some(game) = &status.detected_game {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 pill_badge(ui, "OPEN GAME", pal.accent_green);
                 ui.label(RichText::new(&game.name).strong().color(pal.text_primary));
                 ui.label(
@@ -288,7 +290,7 @@ fn show_audio_isolation_col(
             });
         });
         ui.label(
-            RichText::new("Only currently open apps appear below. Each active source is saved as an isolated WAV stem for FilmCraft.")
+            RichText::new("Only currently open apps appear below. Each active source is saved as an isolated WAV stem for the Video Editor.")
                 .size(11.5)
                 .color(pal.text_secondary),
         );
@@ -472,29 +474,108 @@ fn draw_stem_row(
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.checkbox(enabled, "").changed() {
-                    changed = true;
-                }
+            ui.horizontal_top(|ui| {
+                changed |= ui.checkbox(enabled, "").changed();
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).strong().color(pal.text_primary));
                     ui.label(RichText::new(subtitle).size(11.0).color(pal.text_muted));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            Slider::new(gain_db, -36.0..=12.0)
-                                .fixed_decimals(1)
-                                .suffix(" dB"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    meter_bar(ui, meter, accent, 110.0);
+                    changed |= draw_volume_line(ui, accent, meter, gain_db);
                 });
             });
         });
     ui.add_space(6.0);
     changed
+}
+
+/// The meter and the volume. They get a line of their own: beside the names there is no room for
+/// both, as a game's name can be long and the column narrow.
+fn draw_volume_line(ui: &mut Ui, accent: Color32, meter: f32, gain_db: &mut f32) -> bool {
+    let pal = palette(ui.ctx());
+    let line = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+        // The slider's line has the color of the row otherwise, and can't be seen.
+        ui.visuals_mut().widgets.inactive.bg_fill = pal.bg_elevated;
+        let slider = Slider::new(gain_db, -36.0..=12.0).fixed_decimals(1).suffix(" dB");
+        let changed = ui.add(slider).changed();
+        meter_bar(ui, meter, accent, ui.available_width());
+        changed
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Rect, Shape, pos2, vec2};
+    use replayo_capture::game_detect::DetectedVoiceApp;
+    use replayo_core::DetectedGame;
+
+    fn collect(shape: &Shape, texts: &mut Vec<(String, Rect)>, meters: &mut Vec<Rect>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts, meters)),
+            Shape::Text(text) => {
+                texts.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+            }
+            Shape::Rect(rect) if (rect.rect.height() - 8.0).abs() < 0.01 => meters.push(rect.rect),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn meters_stay_clear_of_the_text() {
+        let status = CaptureStatus {
+            mode: CaptureMode::Idle,
+            detected_game: Some(DetectedGame {
+                name: "A Game With Quite a Long Name: Definitive Edition".into(),
+                exe_name: "LongGame-Win64-Shipping.exe".into(),
+                exe_path: String::new(),
+                pid: 18152,
+                window_title: String::new(),
+                is_fullscreen: true,
+                resolution: (3840, 2160),
+                accent: [0; 3],
+                from_catalog: false,
+            }),
+            open_voice_apps: vec![DetectedVoiceApp {
+                name: "Discord".into(),
+                exe_name: "Discord.exe".into(),
+                pid: 27860,
+            }],
+            target_override: None,
+            buffer_secs: 0.0,
+            target_buffer_secs: 30,
+            recording_secs: 0.0,
+            encoder_backend: String::new(),
+            audio_meters: [0.0; 4],
+            mic_muted: false,
+            discord_pid: None,
+            last_error: None,
+        };
+        // The narrowest and the first width of the page, without the sidebar.
+        for width in [700.0, 1200.0] {
+            let ctx = egui::Context::default();
+            let mut settings = ReplayoSettings::default();
+            let mut studio = CaptureStudioState::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0));
+            let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut show = |ui: &mut Ui| {
+                show_capture_studio(ui, &mut studio, &mut settings, &status);
+            };
+            ctx.run_ui(input(), &mut show).textures_delta.clear();
+            let mut output = ctx.run_ui(input(), &mut show);
+            output.textures_delta.clear();
+
+            let (mut texts, mut meters) = (Vec::new(), Vec::new());
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts, &mut meters);
+            }
+            assert!(meters.len() >= 4, "{} meters at {width}", meters.len());
+            for meter in &meters {
+                assert!(meter.right() <= width, "{meter:?} is cut off at {width}");
+                for (text, rect) in &texts {
+                    assert!(!rect.intersects(*meter), "{text:?} is under a meter at {width}");
+                }
+            }
+        }
+    }
 }

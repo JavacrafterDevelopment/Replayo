@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Replayo — Windows game clipping and recording desktop application with separated multi-track audio and bundled FilmCraft editor."
+description = "Replayo — Windows game clipping and recording desktop application with separated multi-track audio and bundled Video Editor."
 build = "build.rs"
 
 [[bin]]
