@@ -10,7 +10,9 @@ mod overlay;
 pub mod ring;
 pub mod single_instance;
 pub mod splash;
+mod spool;
 mod stats;
+mod stem_buffer;
 pub mod system_info;
 mod thread_priority;
 pub mod video_capture;
@@ -37,15 +39,13 @@ use hotkeys::{HotkeyAction, HotkeyConfig, HotkeyHandle, spawn_hotkey_listener};
 use overlay::{Notice, Overlay};
 use replayo_core::games::DetectedGame;
 use replayo_core::library::ClipEntry;
-use replayo_core::settings::{AudioTrackSettings, CaptureSettings, ReplayoSettings};
+use replayo_core::settings::{AudioTrackSettings, CaptureSettings, ReplayoSettings, app_data_dir};
 use ring::{PlainRecordingSession, ReplayRingBuffer, ReplaySnapshot};
+use spool::Spool;
 use stats::{Repeating, stats};
 use system_info::Load;
-use video_capture::{BgraFrame, ScreenCapturer, hardware_encoder};
+use video_capture::{ScreenCapturer, YuvPlanes, hardware_encoder};
 use video_pipeline::{FrameJob, VideoFormat, VideoPipeline};
-
-const STRIP_THUMB_W: u32 = 320;
-const STRIP_THUMB_H: u32 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -136,12 +136,10 @@ impl CaptureController {
         let (init_w, init_h) = settings.capture.resolution.resolve(1920, 1080);
         let fps = settings.capture.fps.clamp(15, 120);
 
-        let ring = Arc::new(Mutex::new(ReplayRingBuffer::new(
-            window_secs,
-            init_w,
-            init_h,
-            fps,
-        )));
+        let spool = Spool::start(app_data_dir().join("replay-buffer"), !settings.capture.buffer_in_memory);
+        let ring = Arc::new(Mutex::new(
+            ReplayRingBuffer::new(window_secs, init_w, init_h, fps).with_spool(spool),
+        ));
         let meters = Arc::new(AudioMeters::default());
         let mic_muted = Arc::new(AtomicBool::new(settings.audio.mic_muted));
         let stop = Arc::new(AtomicBool::new(false));
@@ -351,7 +349,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 struct CoordinatorRuntime {
     clock_start: Instant,
     capturer: ScreenCapturer,
-    last_frame: Option<Arc<BgraFrame>>,
+    last_frame: Option<Arc<YuvPlanes>>,
     /// Grid position of the screen image that the next capture call returns.
     capturing_slot: Option<u64>,
     due_clips: Vec<DueClip>,
@@ -486,8 +484,10 @@ fn run_capture_coordinator(
             capture_video_tick(&settings, &shared, &mut video, &mut rt);
         } else {
             video.pause();
-            rt.last_frame = None;
-            rt.capturing_slot = None;
+            if rt.capturing_slot.take().is_some() {
+                rt.last_frame = None;
+                rt.capturer.pause();
+            }
             thread::sleep(Duration::from_millis(15));
         }
     }
@@ -526,6 +526,7 @@ fn handle_control_messages(
                 log::debug!("Capture uses the new settings");
                 if let Ok(mut r) = ring.lock() {
                     r.set_window_secs(new_cfg.capture.clip_duration_secs.clamp(5, 300));
+                    r.keep_in_memory(new_cfg.capture.buffer_in_memory);
                 }
                 if let Ok(mut st) = shared.lock() {
                     st.settings = *new_cfg;
@@ -718,16 +719,17 @@ fn log_capturing(shared: &Mutex<SharedState>, capturing: bool) {
 
 /// What the ten-second summary says besides the counts.
 fn log_buffer(shared: &Mutex<SharedState>, ring: &Mutex<ReplayRingBuffer>, load: &mut Load) {
-    let (secs, bytes) =
-        ring.lock().map_or((0, 0), |r| (r.buffered_duration_ms() / 1_000, r.buffered_bytes()));
+    let (secs, held) =
+        ring.lock().map_or_else(|_| Default::default(), |r| (r.buffered_duration_ms() / 1_000, r.held()));
     let recording = shared
         .lock()
         .ok()
         .and_then(|st| st.recording.as_ref().map(|rec| rec.elapsed_ms() / 1_000))
         .map_or_else(String::new, |secs| format!(", recording for {secs} s"));
     log::info!(
-        "Replay buffer: {secs} s in {:.0} MB{recording}; {}",
-        bytes as f64 / f64::from(1 << 20),
+        "Replay buffer: {secs} s, {:.1} MB in memory and {:.0} MB on the disk{recording}; {}",
+        held.memory as f64 / f64::from(1 << 20),
+        held.disk as f64 / f64::from(1 << 20),
         load.since_last().unwrap_or_else(|| "load unknown".to_owned())
     );
 }
@@ -953,7 +955,11 @@ fn capture_video_tick(
         thread::sleep(start.saturating_sub(elapsed));
     }
 
-    let captured = rt.capturer.capture(None, interval / 2);
+    let size = |src_w, src_h| {
+        let (width, height) = settings.resolution.resolve(src_w, src_h);
+        ((width & !1).max(16), (height & !1).max(16))
+    };
+    let captured = rt.capturer.capture(None, interval / 2, size);
     let captured_slot = rt.capturing_slot.replace(slot);
     let changed = matches!(captured, Ok(Some(_)));
     let failed = captured.is_err();
@@ -978,16 +984,18 @@ fn capture_video_tick(
         return;
     };
 
-    let (src_w, src_h) = rt
-        .last_frame
-        .as_ref()
-        .map_or_else(|| rt.capturer.fallback_dimensions(None), |f| (f.width, f.height));
-    let (width, height) = settings.resolution.resolve(src_w, src_h);
+    let (width, height) = rt.last_frame.as_ref().map_or_else(
+        || {
+            let (src_w, src_h) = rt.capturer.fallback_dimensions(None);
+            size(src_w, src_h)
+        },
+        |f| (f.width, f.height),
+    );
     let taken = video.push(FrameJob {
         slot: captured_slot,
         format: VideoFormat {
-            width: (width & !1).max(16),
-            height: (height & !1).max(16),
+            width,
+            height,
             fps,
             bitrate_kbps: settings
                 .video_bitrate_mbps

@@ -13,6 +13,7 @@ mod filmcraft_audio_in;
 mod filmcraft_host;
 mod job_log;
 mod log_file;
+mod previews;
 mod recording_encoder;
 mod settings_view;
 mod startup;
@@ -344,6 +345,8 @@ fn build_native_options(mode: Mode) -> eframe::NativeOptions {
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_desc(adapter);
             desc.required_features |= filmcraft_gpu::optional_features(adapter);
+            // wgpu's own choice reserves hundreds of megabytes ahead, for games.
+            desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
             desc
         });
     }
@@ -547,6 +550,7 @@ impl eframe::App for ReplayoApp {
         if let Some(editor) = self.filmcraft.opened() {
             editor.embedded_logic(ctx);
         }
+        self.filmcraft.rest_when_away(self.tab == AppTab::Editor);
         self.poll_startup_scan();
         self.process_capture_events();
         self.process_update_state(ctx);

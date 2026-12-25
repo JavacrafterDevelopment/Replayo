@@ -632,6 +632,16 @@ impl FilmcraftApp {
         self.pump_file_panels(ui.ctx(), frame);
     }
 
+    /// Frees the monitors' cached frames, for a host whose user has left the editor. Does nothing
+    /// and returns false while something plays.
+    pub fn embedded_free_frames(&mut self) -> bool {
+        if self.playback.playing || self.source_playback.clock.playing || self.session.trim_play.active() {
+            return false;
+        }
+        self.frames.drop_finished();
+        true
+    }
+
     /// Flushes recovery/persistence state when the host application closes.
     pub fn embedded_on_exit(&mut self) {
         self.cancel_control();

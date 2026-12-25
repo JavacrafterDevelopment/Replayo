@@ -27,6 +27,8 @@ const FAILED: &str = "failed ";
 /// Pictures the card may still be working on. A clip is written 300 ms after its hotkey, so the last
 /// ones must be out by then, also at 30 frames a second.
 const IN_FLIGHT: usize = 2;
+/// The pictures in flight, the one being handed over and a spare. At 4K each takes 13 MB of RAM.
+const BUFFERS: usize = IN_FLIGHT + 2;
 /// More than the encoder holds back, so that pictures also come out before the end.
 const TRIAL_FRAMES: i64 = 30;
 
@@ -155,6 +157,7 @@ fn config(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Config {
         profile: Profile::High,
         bframes: false,
         lookahead: None,
+        buffers: Some(BUFFERS),
         ..Config::default()
     }
 }
