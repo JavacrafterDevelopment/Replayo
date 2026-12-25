@@ -97,72 +97,18 @@ public class Noise : Form { Bitmap[] b = new Bitmap[8]; int n;
 "@
 [System.Windows.Forms.Application]::Run((New-Object Noise))
 '@ | Set-Content "$pwd/noise.ps1"
-$noise = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$pwd/noise.ps1" -PassThru -WindowStyle Hidden -RedirectStandardError "$pwd/noise.err"
-Start-Sleep 5
-Get-Content "$pwd/noise.err" | Select-Object -First 5
-"--- buffer off, no clips"
-Start-App $off; Start-Sleep 10
-Measure-It "window only" -Detail
-Stop-App
-"--- buffer on, 1080p"
-Start-App (Settings '{}'); Start-Sleep 40
-Measure-It "1080p buffering, full"
-[W]::Key(0x77); Start-Sleep 12
-Measure-It "1080p, 12 s after a clip"
-Shot "clip"
-Stop-App
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ncoder|processor needs|CHOPPY|Clip saved" | % { "LOG $_" }
-"--- 4K"
+function Start-Noise { $script:noise = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$pwd/noise.ps1" -PassThru -WindowStyle Hidden; Start-Sleep 5 }
+$1080 = '"videoBitrateMbps":24'
+$1440 = '"resolution":"qhd1440p","videoBitrateMbps":40'
 $4k = '"resolution":"uhd4k","videoBitrateMbps":60'
-Start-App (Settings "{$4k}"); Start-Sleep 45
-Measure-It "4K buffering, full" -Detail
-[W]::Key(0x77); Start-Sleep 3
-Measure-It "4K, 3 s after a clip"
-Start-Sleep 14
-Measure-It "4K, 17 s after a clip" -Detail
-Stop-App
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ncoder|processor needs|CHOPPY|Clip saved" | % { "LOG $_" }
-"left in the buffer folder: " + (Get-ChildItem "$data\replay-buffer" -EA 0 | Measure-Object Length -Sum | % { "$($_.Count) files" })
-"--- 4K, buffer in RAM"
-Start-App (Settings "{$4k,`"bufferInMemory`":true}"); Start-Sleep 45
-Measure-It "4K buffering in RAM, full"
-Stop-App
-"--- recording at 4K without the replay buffer"
-Start-App (Settings "{$4k,`"autoStartReplayBuffer`":false}")
-[W]::Key(0x78); Start-Sleep 20
-Measure-It "4K recording, 20 s"
-[W]::Key(0x78); Start-Sleep 6
-Stop-App
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ecording|ncoder|processor needs|CHOPPY|Video:" | % { "LOG $_" }
-Stop-Process $noise -Force -EA 0
-"--- editor with the 4K clip"
-$clips = "$data\clips"
-Get-ChildItem $clips -Directory | % { "clip: $($_.Name): " + ((Get-ChildItem $_.FullName | % { "$($_.Name) $($_.Length)" }) -join ", ") }
-Start-App $off; Start-Sleep 4
-[W]::Click(400, 330); Start-Sleep 25
-Measure-It "editor with a 4K clip" -Detail
-Shot "editor"
-[W]::Key(0x20); Start-Sleep 8; [W]::Key(0x20); Start-Sleep 2
-Measure-It "editor after playing"
-[W]::Click(110, 124); Start-Sleep 12
-Measure-It "library, 12 s after the editor" -Detail
-[W]::SetCursorPos(400, 300) | Out-Null; Start-Sleep 2
-Shot "hover"
-Stop-App
-"--- 30 clips"
-$one = Get-ChildItem $clips -Directory | Sort-Object CreationTime | Select-Object -First 1
-1..29 | % {
-  $to = "$clips\copy$_"; Copy-Item $one.FullName $to -Recurse
-  $j = (Get-Content "$to\clip.json" -Raw).Replace($one.Name, "copy$_") | ConvertFrom-Json
-  $j.id = "copy$_"; $j | ConvertTo-Json -Depth 20 | Set-Content "$to\clip.json"
+foreach ($c in @(@("1080p", $1080), @("1440p", $1440), @("4K", $4k))) {
+  Start-App (Settings "{$($c[1])}"); Start-Sleep 5
+  Start-Noise; Start-Sleep 38
+  Measure-It "$($c[0]) buffering, started before the moving picture"
+  [W]::Key(0x77); Start-Sleep 10
+  Measure-It "$($c[0]) after a clip"
+  Stop-App
+  Get-Content "$data\logs\replayo.log" | Select-String "ncoder|processor needs|CHOPPY|Clip saved" | % { "LOG $_" }
+  Stop-Process $noise -Force -EA 0; Start-Sleep 2
 }
-Start-App $off; Start-Sleep 10
-[W]::Wheel(600, 450, -40); Start-Sleep 6
-Measure-It "library of 30 clips, scrolled through" -Detail
-Shot "library"
-Stop-App
-"--- log"
-Get-Content "$data\logs\replayo.1.log" -EA 0 | Select-Object -Last 60
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
 exit 0

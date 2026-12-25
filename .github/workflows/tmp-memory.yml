@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [d28a7668075caff8d56b5bb0c60a2e64216080fc]
+        ref: [612ab6f0219256496bd870ac5a915d7598e1d7c0]
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
