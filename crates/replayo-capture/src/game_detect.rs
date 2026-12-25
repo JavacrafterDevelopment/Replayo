@@ -14,6 +14,7 @@ pub struct RunningWindow {
     pub exe_name: String,
     pub exe_path: String,
     pub title: String,
+    /// The window of an app, which is not a part of Windows, covers its whole screen.
     pub is_fullscreen: bool,
     pub resolution: (u32, u32),
 }
@@ -102,6 +103,7 @@ pub(crate) use win::pids_of_same_executable;
 #[allow(unsafe_code)]
 mod win {
     use super::{DetectedVoiceApp, RunningWindow, friendly_voice_app_name};
+    use crate::app_window::{is_app_window, is_part_of_windows};
     use replayo_core::{CustomGameRule, DetectedGame, classify_process};
     use std::collections::{HashMap, HashSet};
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
@@ -172,33 +174,16 @@ mod win {
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_invalid()
             && let Some(info) = inspect_hwnd(fg, &procs)
-            && let Some(game) = classify_process(
-                &info.exe_name,
-                &info.exe_path,
-                &info.title,
-                info.pid,
-                info.is_fullscreen,
-                info.resolution,
-                custom_rules,
-            )
+            && let Some(game) = game_in(&info, custom_rules)
         {
             return Some(game);
         }
 
         // If the foreground window is Replayo, Discord, or browser while a game runs in background,
         // inspect visible windows so the user still sees their active game detected.
-        let windows = list_visible_windows_with_procs(&procs);
         let mut best: Option<DetectedGame> = None;
-        for w in windows {
-            if let Some(game) = classify_process(
-                &w.exe_name,
-                &w.exe_path,
-                &w.title,
-                w.pid,
-                w.is_fullscreen,
-                w.resolution,
-                custom_rules,
-            ) {
+        for (_, w) in list_visible_windows_with_procs(&procs) {
+            if let Some(game) = game_in(&w, custom_rules) {
                 if game.from_catalog || game.is_fullscreen {
                     return Some(game);
                 }
@@ -210,17 +195,35 @@ mod win {
         best
     }
 
+    fn game_in(window: &RunningWindow, custom_rules: &[CustomGameRule]) -> Option<DetectedGame> {
+        classify_process(
+            &window.exe_name,
+            &window.exe_path,
+            &window.title,
+            window.pid,
+            window.is_fullscreen,
+            window.resolution,
+            custom_rules,
+        )
+    }
+
     pub fn list_visible_windows_win() -> Vec<RunningWindow> {
         let procs = snapshot_processes();
         list_visible_windows_with_procs(&procs)
+            .into_iter()
+            .filter(|(hwnd, _)| is_app_window(*hwnd))
+            .map(|(_, window)| window)
+            .collect()
     }
 
     struct EnumCtx<'a> {
         procs: &'a HashMap<u32, (u32, String)>,
-        out: Vec<RunningWindow>,
+        out: Vec<(HWND, RunningWindow)>,
     }
 
-    fn list_visible_windows_with_procs(procs: &HashMap<u32, (u32, String)>) -> Vec<RunningWindow> {
+    fn list_visible_windows_with_procs(
+        procs: &HashMap<u32, (u32, String)>,
+    ) -> Vec<(HWND, RunningWindow)> {
         let mut ctx = EnumCtx {
             procs,
             out: Vec::new(),
@@ -241,7 +244,7 @@ mod win {
         if let Some(info) = inspect_hwnd(hwnd, ctx.procs)
             && !info.title.is_empty()
         {
-            ctx.out.push(info);
+            ctx.out.push((hwnd, info));
         }
         BOOL(1)
     }
@@ -260,7 +263,8 @@ mod win {
         if exe_name.is_empty() {
             return None;
         }
-        let (is_fullscreen, resolution) = window_bounds(hwnd);
+        let (covers_screen, resolution) = window_bounds(hwnd);
+        let is_fullscreen = covers_screen && is_app_window(hwnd) && !is_part_of_windows(pid);
         Some(RunningWindow {
             pid,
             exe_name,

@@ -1,6 +1,7 @@
 //! Game detection, desktop capture, multi-track WASAPI/mic audio capture,
 //! rolling replay buffer, plain full-session recording, and global hotkeys.
 
+mod app_window;
 pub mod audio_capture;
 mod audio_timeline;
 pub mod game_detect;
