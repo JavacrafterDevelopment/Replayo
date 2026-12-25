@@ -40,12 +40,13 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
-          components: clippy
 
       - name: Rust cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: win-x64-msvc
+          prefix-key: v1-rust
+          shared-key: win-x64-release
+          cache-workspace-crates: true
 
       - name: Resolve release version, tag, and channel
         id: meta
@@ -74,7 +75,7 @@ jobs:
           Write-Host "Resolved release: version=$version tag=$tag channel=$channel"
 
       - name: Run Replayo unit tests
-        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p replayo-core -p replayo-capture -p replayo-updater -p replayo-uninstaller
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc --lib --bins
 
       - name: Build Replayo.exe & Replayo-Uninstaller.exe (x86_64-pc-windows-msvc release)
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p replayo-app --bin Replayo -p replayo-uninstaller --bin Replayo-Uninstaller

@@ -16,7 +16,7 @@
         AllowSameVersionUpgrades="yes"
         DowngradeErrorMessage="A newer version of Replayo is already installed." />
 
-    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
 
     <Icon Id="ReplayoAppIcon.exe" SourceFile="$(var.RepoRoot)\assets\replayo.ico" />
     <Property Id="ARPPRODUCTICON" Value="ReplayoAppIcon.exe" />

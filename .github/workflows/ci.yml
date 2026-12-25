@@ -4,8 +4,14 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   windows-check:
@@ -17,8 +23,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p replayo-core -p replayo-capture -p replayo-updater -p replayo-uninstaller --locked
-      - run: cargo clippy --no-deps -p replayo-core -p replayo-capture -p replayo-updater -p replayo-uninstaller -p replayo-app --locked -- -D warnings
+        with:
+          prefix-key: v1-rust
+          shared-key: win-x64-ci
+          cache-workspace-crates: true
+          env-vars: CARGO_PROFILE_DEV_OPT_LEVEL CARGO_PROFILE_DEV_DEBUG
+      - run: cargo test --locked --lib --bins
+      - run: cargo clippy --no-deps --locked -- -D warnings
       - name: Build Replayo-Uninstaller and validate WiX MSI definition
         shell: pwsh
         run: |
