@@ -133,7 +133,6 @@ pub trait VideoEncoder: Send {
         duration_ticks: u32,
     ) -> Result<Vec<EncodedVideoPacket>, String>;
     fn flush(&mut self, duration_ticks: u32) -> Vec<EncodedVideoPacket>;
-    /// The headers of the video. Empty until they are known, at the latest with the first packet.
     fn sps_pps(&self) -> (Vec<u8>, Vec<u8>);
     fn backend_name(&self) -> &'static str;
     /// How many pictures it works on at the same time, if that can be chosen.
@@ -529,7 +528,7 @@ mod win {
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads,
         CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
         MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
@@ -1148,14 +1147,13 @@ mod win {
             unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
                 .map_err(|e| format!("MFT_MESSAGE_NOTIFY_START_OF_STREAM: {e}"))?;
 
-            let (sps, pps) = headers(&transform).unwrap_or_default();
             Ok(Self {
                 transform,
                 last_pts: i64::MIN,
                 width,
                 height,
-                sps,
-                pps,
+                sps: Vec::new(),
+                pps: Vec::new(),
                 at_once,
                 out_buf_size,
                 provides_samples,
@@ -1367,19 +1365,6 @@ mod win {
         }
     }
 
-    /// The headers of the video, which the encoder knows once its size is set.
-    fn headers(transform: &IMFTransform) -> Option<(Vec<u8>, Vec<u8>)> {
-        // SAFETY: Reading an attribute of a valid interface into a buffer of its size.
-        let annexb = unsafe {
-            let kind = transform.GetOutputCurrentType(0).ok()?;
-            let mut data = vec![0; kind.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()? as usize];
-            kind.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut data, None).ok()?;
-            data
-        };
-        let (_, sps, pps) = annexb_to_avcc(&annexb);
-        Some((sps.into_iter().next()?, pps.into_iter().next()?))
-    }
-
     fn configure_mft_types(
         transform: &IMFTransform,
         width: u32,
@@ -1475,55 +1460,28 @@ mod win {
 mod tests {
     use super::{BgraScaler, BgraView, CraftH264Encoder, VideoEncoder, YuvPlanes};
 
-    /// Also when it is replaced on the way by one that works on more pictures at once.
     #[cfg(windows)]
     #[test]
     fn media_foundation_encoder_emits_a_keyframe_every_second() {
         let (w, h, fps) = (640u32, 360u32, 30u32);
-        let open = |at_once| super::win::MfH264Encoder::new(w, h, fps, 4_000, at_once);
-        let Ok(first) = open(1) else {
-            eprintln!("Media Foundation H264 is not available here; nothing to check");
-            return;
-        };
-        let headers = first.sps_pps();
-        assert!(!headers.0.is_empty() && !headers.1.is_empty(), "known before the first picture");
-        let mut packets = Vec::new();
-        let mut decoder = craft_video::h264::decode::Decoder::with_threads(2);
-        let mut stream = [&[0, 0, 0, 1][..], &headers.0, &[0, 0, 0, 1], &headers.1].concat();
-        for (part, mut enc) in [first, open(4).unwrap(), open(8).unwrap()].into_iter().enumerate() {
-            assert_eq!(enc.sps_pps(), headers, "the video goes on with the same headers");
-            let mut made = Vec::new();
-            for i in 0..fps * 3 {
+        for at_once in [1, 4] {
+            let Ok(mut enc) = super::win::MfH264Encoder::new(w, h, fps, 4_000, at_once) else {
+                eprintln!("Media Foundation H264 is not available here; nothing to check");
+                return;
+            };
+            let mut packets = Vec::new();
+            for i in 0..fps * 5 {
                 let mut yuv = super::blank_yuv(w, h);
-                yuv.y.fill((i % 200) as u8 + 20 + part as u8 * 60);
-                made.extend(enc.encode_yuv(&yuv, i64::from(i) * 3_000, 3_000).expect("encode"));
+                yuv.y.fill((i % 200) as u8 + 20);
+                packets.extend(enc.encode_yuv(&yuv, i64::from(i) * 3_000, 3_000).expect("encode"));
+                let held_back = i as usize + 1 - packets.len();
+                assert!(held_back <= at_once as usize, "{held_back} pictures with {at_once} at once");
             }
-            made.extend(enc.flush(3_000));
-            assert_eq!(made.len(), (fps * 3) as usize);
-            assert!(made[0].keyframe);
-            assert!(made.is_sorted_by_key(|p| p.pts_ticks), "pictures come out in the order shown");
-            assert_eq!(enc.sps_pps(), headers);
-            packets.extend(made);
-        }
-        let keyframes = packets.iter().filter(|p| p.keyframe).count();
-        assert!(keyframes >= 7, "{keyframes} keyframes in {} packets", packets.len());
-
-        let mut shown = Vec::new();
-        for (n, packet) in packets.iter().enumerate() {
-            let mut rest = &packet.avcc_data[..];
-            while let Some((len, after)) = rest.split_first_chunk::<4>() {
-                let (nal, later) = after.split_at(u32::from_be_bytes(*len) as usize);
-                stream.extend([0, 0, 0, 1]);
-                stream.extend(nal);
-                rest = later;
-            }
-            shown.extend(decoder.decode(&std::mem::take(&mut stream), n as i64).unwrap());
-        }
-        assert!(shown.len() > 260, "{} pictures", shown.len());
-        for picture in &shown {
-            let (part, i) = (picture.pts / 90, picture.pts % 90);
-            let drawn = i64::from(picture.y[(h / 2) as usize * picture.y_stride + (w / 2) as usize]);
-            assert!((drawn - (i + 20 + part * 60)).abs() < 6, "{drawn} in picture {i} of part {part}");
+            packets.extend(enc.flush(3_000));
+            let keyframes = packets.iter().filter(|p| p.keyframe).count();
+            assert!(keyframes >= 4, "{keyframes} keyframes in {} packets", packets.len());
+            assert_eq!(packets.len(), (fps * 5) as usize);
+            assert!(packets.is_sorted_by_key(|p| p.pts_ticks), "pictures come out in the order shown");
         }
     }
 

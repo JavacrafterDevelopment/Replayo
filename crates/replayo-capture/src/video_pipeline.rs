@@ -22,7 +22,7 @@ use crate::video_capture::{
 /// Frames that may wait for the encoder. More would only hide that it cannot keep up.
 const QUEUE: usize = 4;
 /// How many pictures the processor's encoder works on at the same time. More are faster, but take
-/// far more memory, so it starts with the first number and only moves on while it cannot keep up.
+/// far more memory, so it is the first number with which it keeps up.
 const AT_ONCE: [u32; 3] = [1, 4, 8];
 
 /// The number after `now` for a processor with this many threads.
@@ -30,7 +30,51 @@ fn more_at_once(now: u32, threads: u32) -> Option<u32> {
     AT_ONCE.into_iter().map(|n| n.min(threads)).find(|&n| n > now)
 }
 
-/// How busy the encoder is, to find out whether it keeps up.
+/// Finds out with a few pictures how many at once the processor's encoder needs for `format`. That
+/// cannot wait until it is too slow: another number makes a new video.
+fn at_once_needed(format: VideoFormat, threads: u32) -> Result<u32, String> {
+    let mut picture = blank_yuv(format.width, format.height);
+    let mut noise = 1u32;
+    for y in &mut picture.y {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *y = 60 + (noise >> 25) as u8;
+    }
+    let mut now = AT_ONCE[0];
+    // Nothing is left to choose after the last number.
+    while let Some(more) = more_at_once(now, threads) {
+        let mut encoder = create_h264_encoder(format, None, now)?;
+        if encoder.pictures_at_once().is_none() {
+            break;
+        }
+        // The first ones only fill the encoder.
+        let (first, all) = (now + 1, 3 * now + 3);
+        let mut spent = Duration::ZERO;
+        for n in 0..all {
+            picture.y.rotate_left(2 * format.width as usize + 4);
+            let ticks = 90_000 / format.fps.max(1);
+            let started = Instant::now();
+            encoder.encode_yuv(&picture, i64::from(n * ticks), ticks)?;
+            if n >= first {
+                spent += started.elapsed();
+            }
+        }
+        let each = spent / (all - first);
+        // A game takes its share of the processor later on.
+        let enough = each.as_secs_f64() * f64::from(format.fps) < 0.65;
+        log::info!(
+            "The processor needs {:.1} ms for a picture of {format} with {now} at once{}",
+            each.as_secs_f64() * 1e3,
+            if enough { "" } else { ", which is too long" }
+        );
+        if enough {
+            break;
+        }
+        now = more;
+    }
+    Ok(now)
+}
+
+/// How busy the encoder is, to notice when it does not keep up after all.
 #[derive(Debug)]
 struct Load {
     /// Start of the second that is being measured.
@@ -41,7 +85,7 @@ struct Load {
 
 impl Load {
     /// Full seconds in a row that are more than a hitch.
-    const TOO_MANY: u32 = 3;
+    const TOO_MANY: u32 = 5;
 
     fn measured_from(since: Instant) -> Self {
         Self { since, spent: Duration::ZERO, full_seconds: 0 }
@@ -50,17 +94,13 @@ impl Load {
     /// Adds a picture that took `spent` until `now`. Returns whether the encoder has had next to no
     /// time left for a while.
     fn is_too_much(&mut self, spent: Duration, now: Instant) -> bool {
-        let lasted = now.saturating_duration_since(self.since);
-        if lasted.is_zero() {
-            return false;
-        }
         self.spent += spent;
-        if lasted < Duration::from_secs(1) {
-            return false;
+        let lasted = now.saturating_duration_since(self.since);
+        if lasted >= Duration::from_secs(1) {
+            let full = self.spent.as_secs_f64() > lasted.as_secs_f64() * 0.9;
+            self.full_seconds = if full { self.full_seconds + 1 } else { 0 };
+            (self.since, self.spent) = (now, Duration::ZERO);
         }
-        let full = self.spent.as_secs_f64() > lasted.as_secs_f64() * 0.9;
-        self.full_seconds = if full { self.full_seconds + 1 } else { 0 };
-        (self.since, self.spent) = (now, Duration::ZERO);
         self.full_seconds >= Self::TOO_MANY
     }
 }
@@ -159,20 +199,6 @@ struct OpenEncoder {
     load: Load,
 }
 
-impl OpenEncoder {
-    fn ticks(&self) -> u32 {
-        90_000 / self.format.fps.max(1)
-    }
-
-    fn describe(&self) -> String {
-        let at_once = self
-            .encoder
-            .pictures_at_once()
-            .map_or_else(String::new, |n| format!(" with {n} pictures at once"));
-        format!("{}{at_once}, {}", self.encoder.backend_name(), self.format)
-    }
-}
-
 struct Worker<'a> {
     shared: &'a Mutex<SharedState>,
     ring: &'a Mutex<ReplayRingBuffer>,
@@ -180,7 +206,7 @@ struct Worker<'a> {
     /// Shown while the screen cannot be captured.
     blank: Option<Arc<YuvPlanes>>,
     last_still: Option<Instant>,
-    /// How many pictures at once the processor's encoder needs to keep up with this format.
+    /// How many pictures at once the processor's encoder needs for this format.
     at_once: Option<(VideoFormat, u32)>,
     /// Why nothing can be encoded.
     trouble: Repeating,
@@ -266,14 +292,16 @@ impl Worker<'_> {
                 if hardware { "first trying" } else { "without" }
             );
         }
-        let VideoFormat { width, height, fps, .. } = job.format;
-        let at_once = self.at_once.filter(|(format, _)| *format == job.format).map_or(AT_ONCE[0], |(_, n)| n);
+        let at_once = if hardware { AT_ONCE[0] } else { self.at_once_for(job.format)? };
         let encoder = create_h264_encoder(job.format, job.hardware, at_once)?;
         let backend = encoder.backend_name().to_owned();
         if !quiet {
             log::info!("Video encoder {backend} opened in {} ms", started.elapsed().as_millis());
         }
+        let working = encoder.pictures_at_once().map_or_else(String::new, |n| format!(" ({n} at once)"));
+        stats().video().encoder = format!("{backend}{working}, {}", job.format);
         if let Ok(mut ring) = self.ring.lock() {
+            let VideoFormat { width, height, fps, .. } = job.format;
             ring.reconfigure_video(width, height, fps);
             ring.clear_video();
         }
@@ -281,49 +309,38 @@ impl Worker<'_> {
             st.encoder_backend = backend;
             st.last_error = None;
         }
-        let open = self.open.insert(OpenEncoder {
+        self.open = Some(OpenEncoder {
             encoder,
             format: job.format,
             hardware,
             first_slot: job.slot,
             load: Load::measured_from(Instant::now()),
         });
-        stats().video().encoder = open.describe();
         Ok(())
     }
 
-    /// Replaces the processor's encoder by one that works on more pictures at once. The video goes
-    /// on where it was: the headers are the same, and the new encoder begins with a keyframe.
-    fn speed_up(&mut self, next_slot: u64) {
-        let recording = self.is_recording();
-        let Some(open) = self.open.as_mut().filter(|open| !open.hardware) else {
-            return;
-        };
-        let threads = thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        let Some(more) = open.encoder.pictures_at_once().and_then(|now| more_at_once(now, threads)) else {
-            return;
-        };
-        let faster = match create_h264_encoder(open.format, None, more) {
-            Ok(faster) => faster,
-            Err(err) => {
-                log::warn!("The video encoder stays as it is: {err}");
-                return;
-            }
-        };
-        if recording && faster.sps_pps() != open.encoder.sps_pps() {
-            log::warn!("The video encoder is too slow, but can only be replaced after the recording");
-            open.load = Load::measured_from(Instant::now() + Duration::from_secs(30));
-            return;
+    fn at_once_for(&mut self, format: VideoFormat) -> Result<u32, String> {
+        if let Some((_, n)) = self.at_once.filter(|(known, _)| *known == format) {
+            return Ok(n);
         }
-        log::info!("The video encoder is too slow. It works on {more} pictures at once from now on");
-        let late = open.encoder.flush(open.ticks());
-        self.deliver(late, None);
-        if let Some(open) = &mut self.open {
-            open.encoder = faster;
-            open.first_slot = next_slot;
-            open.load = Load::measured_from(Instant::now());
+        let n = at_once_needed(format, processor_threads())?;
+        self.at_once = Some((format, n));
+        Ok(n)
+    }
+
+    /// Closes the processor's encoder if it can work on more pictures at once: it does so when it
+    /// opens again for the next picture. The replay buffer starts anew then, as with any other
+    /// encoder, but would be choppy from here on otherwise.
+    fn speed_up(&mut self) {
+        let Some(open) = self.open.as_ref().filter(|open| !open.hardware) else {
+            return;
+        };
+        let more = open.encoder.pictures_at_once().and_then(|n| more_at_once(n, processor_threads()));
+        if let Some(more) = more
+            && !self.is_recording()
+        {
             self.at_once = Some((open.format, more));
-            stats().video().encoder = open.describe();
+            self.close(&format!("it is too slow, and has to work on {more} pictures at once"));
         }
     }
 
@@ -357,7 +374,7 @@ impl Worker<'_> {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let ticks = open.ticks();
+        let ticks = 90_000 / format.fps.max(1);
         let pts = (job.slot - open.first_slot) as i64 * i64::from(ticks);
         let started = Instant::now();
         let packets = match open.encoder.encode_yuv(&picture, pts, ticks) {
@@ -383,27 +400,16 @@ impl Worker<'_> {
                 return;
             }
         };
-        let too_much = open.load.is_too_much(started.elapsed(), Instant::now());
-        let now_ms = format.slot_ms(job.slot);
-        let still = job.frame.is_some().then(|| self.still(&picture, now_ms)).flatten();
-        self.deliver(packets, still);
-        if too_much {
-            self.speed_up(job.slot + 1);
-        }
-    }
-
-    /// Adds what the open encoder made to the replay buffer and the recording.
-    fn deliver(&self, packets: Vec<EncodedVideoPacket>, still: Option<Still>) {
-        let Some(open) = &self.open else {
-            return;
-        };
+        let too_slow = open.load.is_too_much(started.elapsed(), Instant::now());
         let (sps, pps) = open.encoder.sps_pps();
-        let ticks = i64::from(open.ticks());
+        let first_slot = open.first_slot;
         // An encoder returns pictures some frames after it was given them.
         let shown_at = |pts: i64| {
-            let frames = (pts + ticks / 2) / ticks;
-            open.format.slot_ms(open.first_slot + frames.max(0) as u64)
+            let frames = (pts + i64::from(ticks / 2)) / i64::from(ticks);
+            format.slot_ms(first_slot + frames.max(0) as u64)
         };
+        let now_ms = format.slot_ms(job.slot);
+        let still = job.frame.is_some().then(|| self.still(&picture, now_ms)).flatten();
 
         if let Ok(mut ring) = self.ring.lock() {
             ring.set_sps_pps(sps.clone(), pps.clone());
@@ -418,7 +424,7 @@ impl Worker<'_> {
             && let Some(rec) = st.recording.as_mut()
         {
             if rec.sps.is_empty() {
-                (rec.width, rec.height) = (open.format.width, open.format.height);
+                (rec.width, rec.height) = (format.width, format.height);
             }
             for packet in packets {
                 rec.push_video(shown_at(packet.pts_ticks), &sps, &pps, packet);
@@ -426,6 +432,9 @@ impl Worker<'_> {
             if let Some(still) = still {
                 rec.push_still(still);
             }
+        }
+        if too_slow {
+            self.speed_up();
         }
     }
 
@@ -442,6 +451,10 @@ impl Worker<'_> {
             .ok()
             .map(|jpeg| Still { timestamp_ms, jpeg: jpeg.into() })
     }
+}
+
+fn processor_threads() -> u32 {
+    thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
 fn count(packets: &[EncodedVideoPacket], took: Duration) {
@@ -465,23 +478,49 @@ mod tests {
         assert_eq!([1, 2].map(|now| more_at_once(now, 2)), [Some(2), None]);
         assert_eq!(more_at_once(1, 1), None);
 
-        /// Feeds pictures that take `ms` each, at most 60 a second, for ten seconds.
-        fn seconds_until_too_much(load: &mut Load, now: &mut Instant, ms: u64) -> Option<u64> {
-            let (started, picture) = (*now, Duration::from_millis(ms));
-            while *now - started < Duration::from_secs(10) {
-                *now += picture.max(Duration::from_micros(16_667));
-                if load.is_too_much(picture, *now) {
-                    return Some((*now - started).as_secs());
-                }
-            }
-            None
-        }
         let mut now = Instant::now();
         let mut load = Load::measured_from(now);
-        assert_eq!(seconds_until_too_much(&mut load, &mut now, 13), None);
-        assert_eq!(seconds_until_too_much(&mut load, &mut now, 25), Some(3));
-        // Not measured yet.
-        let mut load = Load::measured_from(now + Duration::from_secs(5));
-        assert_eq!(seconds_until_too_much(&mut load, &mut now, 25), Some(8));
+        // Pictures that take `ms` each, at most 60 a second, for `secs`.
+        let mut is_too_much = |ms: u64, secs: u64| {
+            let (end, picture) = (now + Duration::from_secs(secs), Duration::from_millis(ms));
+            let mut too_much = false;
+            while now < end {
+                now += picture.max(Duration::from_micros(16_667));
+                too_much |= load.is_too_much(picture, now);
+            }
+            too_much
+        };
+        assert!(!is_too_much(13, 10));
+        assert!(!is_too_much(40, 3), "a hitch");
+        assert!(!is_too_much(5, 3));
+        assert!(is_too_much(25, 8));
+    }
+
+    /// Whatever encoder this computer has, it opens for the first picture and stays open.
+    #[test]
+    fn an_encoder_opens_and_fills_the_replay_buffer() {
+        let shared = Mutex::new(SharedState {
+            settings: replayo_core::settings::ReplayoSettings::default(),
+            replay_enabled: true,
+            detected_game: None,
+            target_override: None,
+            discord_pid: None,
+            open_voice_apps: Vec::new(),
+            recording: None,
+            encoder_backend: String::new(),
+            last_error: None,
+            events: std::collections::VecDeque::new(),
+        });
+        let ring = Mutex::new(ReplayRingBuffer::new(5, 320, 180, 30));
+        let (jobs, queue) = sync_channel(20);
+        let format = VideoFormat { width: 320, height: 180, fps: 30, bitrate_kbps: 2_000 };
+        for slot in 7..27 {
+            assert!(jobs.send(Job::Frame(FrameJob { slot, format, frame: None, hardware: None })).is_ok());
+        }
+        drop(jobs);
+        run(&queue, &shared, &ring);
+        assert_eq!(shared.lock().unwrap().last_error, None);
+        let ring = ring.lock().unwrap();
+        assert!((400..=700).contains(&ring.buffered_duration_ms()), "{}", ring.buffered_duration_ms());
     }
 }
