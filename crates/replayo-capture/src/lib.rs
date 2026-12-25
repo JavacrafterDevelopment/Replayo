@@ -44,7 +44,7 @@ use ring::{PlainRecordingSession, ReplayRingBuffer, ReplaySnapshot};
 use spool::Spool;
 use stats::{Repeating, stats};
 use system_info::Load;
-use video_capture::{ScreenCapturer, YuvPlanes, hardware_encoder};
+use video_capture::{ScreenCapturer, YuvPlanes, hardware_encoder, hardware_encoder_is_expected};
 use video_pipeline::{FrameJob, VideoFormat, VideoPipeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,7 +480,11 @@ fn run_capture_coordinator(
         }) else {
             break;
         };
-        if let Some(settings) = capture {
+        // What is being captured already goes on.
+        let waits = |c: &CaptureSettings| {
+            rt.capturing_slot.is_none() && c.graphics_encoder && hardware_encoder_is_expected()
+        };
+        if let Some(settings) = capture.filter(|c| !waits(c)) {
             capture_video_tick(&settings, &shared, &mut video, &mut rt);
         } else {
             video.pause();

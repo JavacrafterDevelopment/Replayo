@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use filmcraft_platform::nvenc::{Config, Nvenc, Packet, Profile};
 use replayo_capture::video_capture::{
-    VideoEncoder, YuvPlanes, blank_yuv, offer_hardware_encoder,
+    VideoEncoder, YuvPlanes, blank_yuv, expect_hardware_encoder, offer_hardware_encoder,
 };
 use replayo_core::mp4_mux::EncodedVideoPacket;
 use replayo_core::settings::{ReplayoSettings, app_data_dir};
@@ -27,8 +27,8 @@ const FAILED: &str = "failed ";
 /// Pictures the card may still be working on. A clip is written 300 ms after its hotkey, so the last
 /// ones must be out by then, also at 30 frames a second.
 const IN_FLIGHT: usize = 2;
-/// The pictures in flight, the one being handed over and a spare. At 4K each takes 13 MB of RAM.
-const BUFFERS: usize = IN_FLIGHT + 2;
+/// The pictures in flight and the one being handed over. At 4K each takes 13 MB of RAM.
+const BUFFERS: usize = IN_FLIGHT + 1;
 /// More than the encoder holds back, so that pictures also come out before the end.
 const TRIAL_FRAMES: i64 = 30;
 
@@ -56,7 +56,7 @@ pub fn turn_off_after_crash(settings: &mut ReplayoSettings) -> Option<String> {
 }
 
 /// Lets capture use the graphics card once a trial has worked. The trial runs once per start, in
-/// the background; until then the processor encodes.
+/// the background. Call this before capture starts, so that it waits for the result.
 pub fn offer(settings: &ReplayoSettings) {
     static TRIAL: Once = Once::new();
     if !settings.capture.graphics_encoder {
@@ -66,6 +66,7 @@ pub fn offer(settings: &ReplayoSettings) {
         return;
     }
     TRIAL.call_once(|| {
+        expect_hardware_encoder(true);
         let spawned = thread::Builder::new()
             .name("replayo-encoder-trial".to_owned())
             .spawn(|| {
@@ -77,11 +78,15 @@ pub fn offer(settings: &ReplayoSettings) {
                         log::info!("The graphics card can record");
                         offer_hardware_encoder(open);
                     }
-                    Err(why) => log::warn!("Recording with the processor: {why}"),
+                    Err(why) => {
+                        log::warn!("Recording with the processor: {why}");
+                        expect_hardware_encoder(false);
+                    }
                 }
             });
         if let Err(err) = spawned {
             log::warn!("The graphics card's encoder was not tried: {err}");
+            expect_hardware_encoder(false);
         }
     });
 }

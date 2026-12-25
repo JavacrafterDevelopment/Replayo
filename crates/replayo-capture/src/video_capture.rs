@@ -3,8 +3,8 @@
 //! Foundation MFT with pure-Rust `craft_video` fallback).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, Preset, Profile, RateControl, YuvFrame};
 use replayo_core::filmstrip::fit_dims;
@@ -17,11 +17,31 @@ pub type HardwareEncoderFactory = fn(u32, u32, u32, u32) -> Result<Box<dyn Video
 
 static HARDWARE_ENCODER: OnceLock<HardwareEncoderFactory> = OnceLock::new();
 static HARDWARE_ENCODER_FAILED: AtomicBool = AtomicBool::new(false);
+/// Until when capture waits for the hardware encoder instead of starting with the processor's.
+static HARDWARE_ENCODER_EXPECTED: Mutex<Option<Instant>> = Mutex::new(None);
+/// A trial of the hardware encoder that takes longer than this is not worth waiting for.
+const PATIENCE: Duration = Duration::from_secs(4);
 
 /// Lets capture use the graphics card's encoder from now on. Without one, or once it has failed,
 /// the processor encodes, which competes with the game for time.
 pub fn offer_hardware_encoder(open: HardwareEncoderFactory) {
     let _ = HARDWARE_ENCODER.set(open);
+    expect_hardware_encoder(false);
+}
+
+/// Whether [`offer_hardware_encoder`] is likely to be called within seconds. Capture does not start
+/// until then: the processor's encoder would take far more memory for a moment, and the replay
+/// buffer starts anew with the next encoder anyway.
+pub fn expect_hardware_encoder(expected: bool) {
+    *HARDWARE_ENCODER_EXPECTED.lock().unwrap_or_else(PoisonError::into_inner) =
+        expected.then(|| Instant::now() + PATIENCE);
+}
+
+pub(crate) fn hardware_encoder_is_expected() -> bool {
+    HARDWARE_ENCODER_EXPECTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|until| Instant::now() < until)
 }
 
 /// The hardware encoder to use, if there is one that has not failed.

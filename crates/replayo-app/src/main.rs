@@ -428,8 +428,8 @@ fn create_replayo_app(
         root: settings.clips_root(),
         clips: Vec::new(),
     };
-    let capture = CaptureController::start(settings.clone());
     recording_encoder::offer(&settings);
+    let capture = CaptureController::start(settings.clone());
     let studio_state = CaptureStudioState {
         visible_windows: Vec::new(),
         input_devices: Vec::new(),
