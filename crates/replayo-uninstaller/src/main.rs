@@ -451,6 +451,11 @@ mod win {
             "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
             "Replayo",
         );
+        delete_reg_value(
+            HKEY_CURRENT_USER,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+            "Replayo",
+        );
         delete_reg_tree(
             HKEY_CURRENT_USER,
             "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Replayo",

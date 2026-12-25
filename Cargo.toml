@@ -17,7 +17,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -160,7 +160,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-lto = "thin"
+# Cross-crate ThinLTO across wgpu/egui/filmcraft added 20-35 minutes to Windows release links
+# and doubled .rlib cache size; lto = false keeps fast per-crate thin-local LTO at -O3.
+lto = false
 codegen-units = 16
 strip = true
 

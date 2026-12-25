@@ -35,6 +35,7 @@ pub enum SettingsAction {
     RecordHotkey(bool),
     OpenExportsFolder,
     RemoveOldCopy,
+    ToggleLaunchAtStartup(bool),
 }
 
 #[derive(Default)]
@@ -148,6 +149,15 @@ fn show_general(
     settings: &mut ReplayoSettings,
     action: &mut Option<SettingsAction>,
 ) -> bool {
+    show_general_for(ui, settings, action, is_msi_install())
+}
+
+fn show_general_for(
+    ui: &mut Ui,
+    settings: &mut ReplayoSettings,
+    action: &mut Option<SettingsAction>,
+    is_msi: bool,
+) -> bool {
     let mut dirty = false;
     group(ui, "Appearance", "Follow System uses the light or dark mode of Windows.", |g| {
         g.block(|ui| {
@@ -162,6 +172,29 @@ fn show_general(
                 }
             });
         });
+    });
+    group(ui, "Startup and window", "", |g| {
+        if is_msi {
+            if g.switch(
+                "Open when your PC starts",
+                "Starts Replayo automatically when you sign in to Windows.",
+                &mut settings.launch_at_startup,
+            ) {
+                *action = Some(SettingsAction::ToggleLaunchAtStartup(settings.launch_at_startup));
+            }
+        } else {
+            g.disabled_switch(
+                "Open when your PC starts",
+                "Not available in the portable version. Only available in the MSI installer version.",
+                false,
+            );
+        }
+        dirty |= g.switch(
+            "Minimize to taskbar when pressing X",
+            "Keeps Replayo running in the taskbar so instant replay and hotkeys stay active. \
+             Use Quit Replayo in the sidebar or close from the taskbar to exit.",
+            &mut settings.minimize_to_taskbar,
+        );
     });
     show_folders(ui, settings, action);
     group(ui, "Video Editor", "", |g| {
@@ -883,6 +916,19 @@ mod tests {
                     show_settings_view(ui, &mut view, &mut settings, &status, &[], state, "1.0.0");
                 assert!(action.is_none());
             });
+            assert_eq!(settings, ReplayoSettings::default());
+        }
+    }
+
+    #[test]
+    fn general_tab_renders_cleanly_for_both_msi_and_portable() {
+        for is_msi in [true, false] {
+            let mut settings = ReplayoSettings::default();
+            let mut action = None;
+            egui::__run_test_ui(|ui| {
+                assert!(!show_general_for(ui, &mut settings, &mut action, is_msi));
+            });
+            assert!(action.is_none());
             assert_eq!(settings, ReplayoSettings::default());
         }
     }

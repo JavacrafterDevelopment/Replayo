@@ -37,8 +37,8 @@ use replayo_capture::single_instance::{self, Launch};
 use replayo_capture::{CaptureController, CaptureEvent, CaptureMode, CaptureStatus};
 use replayo_core::library::{ClipEntry, ClipLibrary};
 use replayo_core::settings::{
-    ReplayoSettings, ThemePreference, app_data_dir, exports_dir, is_portable_install,
-    uninstaller_exe_path,
+    ReplayoSettings, ThemePreference, app_data_dir, exports_dir, is_msi_install,
+    is_portable_install, uninstaller_exe_path,
 };
 use replayo_capture::old_install::{NotRemoved, OldInstall};
 use replayo_capture::splash::Splash;
@@ -154,6 +154,7 @@ struct ReplayoApp {
     toast: Option<ToastNotice>,
     logo_tex: Option<TextureHandle>,
     just_updated: bool,
+    allow_close: bool,
 }
 
 fn main() -> eframe::Result {
@@ -181,6 +182,12 @@ fn main() -> eframe::Result {
 
     let mut settings = ReplayoSettings::load();
     settings.log_changes(&mut BTreeMap::new());
+    if is_msi_install()
+        && settings.launch_at_startup
+        && let Err(err) = replayo_capture::autostart::refresh_if_enabled(settings.launch_at_startup)
+    {
+        log::warn!("Could not refresh Windows startup entry: {err}");
+    }
     let recording_problem = recording_encoder::turn_off_after_crash(&mut settings);
     let started_with = match startup::prepare(reason, &mut settings) {
         startup::Next::Open(splash, problem) => StartedWith {
@@ -486,6 +493,7 @@ fn create_replayo_app(
         toast,
         logo_tex,
         just_updated,
+        allow_close: false,
     }
 }
 
@@ -561,7 +569,9 @@ impl eframe::App for ReplayoApp {
         {
             *splash = None;
         }
-        craft::ui::shell::embed::logic(ctx, || craft::ui::shell::embed::CloseDecision::Close);
+        if !self.handle_close_request(ctx) {
+            craft::ui::shell::embed::logic(ctx, || craft::ui::shell::embed::CloseDecision::Close);
+        }
         self.motion.request_live_refresh(ctx);
     }
 
@@ -643,6 +653,33 @@ impl ReplayoApp {
         self.settings.log_changes(&mut self.logged_settings);
         if let Err(err) = self.settings.save() {
             log::error!("Settings not saved: {err}");
+        }
+    }
+
+    fn request_exit(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) -> bool {
+        let (close_requested, already_minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.close_requested(), vp.minimized == Some(true))
+        });
+        if !close_requested {
+            return false;
+        }
+        if should_minimize_on_close(
+            self.settings.minimize_to_taskbar,
+            self.allow_close,
+            already_minimized,
+        ) {
+            log::info!("Closing the window minimized Replayo to the taskbar");
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            true
+        } else {
+            false
         }
     }
 
@@ -842,7 +879,7 @@ impl ReplayoApp {
             return;
         }
         match startup::restart(startup::UPDATE_NOW_ARG) {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(()) => self.request_exit(ctx),
             Err(err) => self.show_error(err),
         }
     }
@@ -937,6 +974,26 @@ impl ReplayoApp {
     ) {
         let pal = palette(ui.ctx());
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            if self.settings.minimize_to_taskbar {
+                let quit_btn = Button::new(
+                    RichText::new("Quit Replayo")
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                )
+                .min_size(Vec2::new(ui.available_width(), 28.0))
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.0, pal.border_subtle))
+                .corner_radius(CornerRadius::same(7));
+                if ui
+                    .add(quit_btn)
+                    .on_hover_text("Close Replayo completely instead of minimizing to the taskbar")
+                    .clicked()
+                {
+                    self.request_exit(ui.ctx());
+                }
+                ui.add_space(6.0);
+            }
+
             let theme_btn = Button::new(
                 RichText::new(format!("Theme: {}", self.settings.theme.label()))
                     .size(11.5)
@@ -1217,7 +1274,7 @@ impl ReplayoApp {
                     log::info!("Starting {}", uninstaller.display());
                     match Command::new(&uninstaller).spawn() {
                         Ok(_) => {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.request_exit(ctx);
                         }
                         Err(err) => {
                             self.show_toast(ToastNotice {
@@ -1260,8 +1317,24 @@ impl ReplayoApp {
                 }
                 self.save_settings();
             }
+            SettingsAction::ToggleLaunchAtStartup(enabled) => {
+                if let Err(err) = replayo_capture::autostart::set_enabled(enabled) {
+                    log::error!("Windows startup setting was not updated: {err}");
+                    self.settings.launch_at_startup = !enabled;
+                    self.show_error(format!("Could not update startup setting: {err}"));
+                }
+                self.save_settings();
+            }
         }
     }
+}
+
+fn should_minimize_on_close(
+    minimize_to_taskbar: bool,
+    allow_close: bool,
+    already_minimized: bool,
+) -> bool {
+    minimize_to_taskbar && !allow_close && !already_minimized
 }
 
 fn log_failure<T, E: std::fmt::Display>(what: &str, result: Result<T, E>) {
@@ -1337,4 +1410,17 @@ fn open_folder_in_os(path: &PathBuf) {
 #[allow(dead_code)]
 fn _unused_align_anchor() -> Align2 {
     Align2::CENTER_CENTER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_minimize_on_close;
+
+    #[test]
+    fn minimizes_only_when_enabled_visible_and_not_forced_to_close() {
+        assert!(!should_minimize_on_close(false, false, false));
+        assert!(should_minimize_on_close(true, false, false));
+        assert!(!should_minimize_on_close(true, true, false));
+        assert!(!should_minimize_on_close(true, false, true));
+    }
 }

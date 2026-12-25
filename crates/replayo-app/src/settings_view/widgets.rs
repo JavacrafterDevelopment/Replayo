@@ -80,12 +80,31 @@ impl Group<'_> {
         control_width: f32,
         add_control: impl FnOnce(&mut Ui) -> R,
     ) -> R {
+        let pal = palette(self.ui.ctx());
+        self.row_layout(
+            mark,
+            (title, pal.text_primary),
+            (detail, detail_color),
+            control_width,
+            add_control,
+        )
+    }
+
+    fn row_layout<R>(
+        &mut self,
+        mark: Option<(&str, Color32)>,
+        (title, title_color): (&str, Color32),
+        (detail, detail_color): (&str, Color32),
+        control_width: f32,
+        add_control: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
         self.divide();
         let mark_width = if mark.is_some() { 48.0 } else { 0.0 };
         let width = self.ui.available_width();
         let text_width =
             (width - 2.0 * ROW_PADDING.x - mark_width - control_width - ROW_GAP).max(80.0);
-        let text = RowText::layout(self.ui, title, detail, detail_color, text_width);
+        let text =
+            RowText::layout(self.ui, (title, title_color), detail, detail_color, text_width);
         let height = text.height().max(CONTROL_HEIGHT) + 2.0 * ROW_PADDING.y;
         let (row, _) = self.ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         let inner = row.shrink2(ROW_PADDING);
@@ -150,8 +169,34 @@ impl Group<'_> {
         }
         let enabled = self.ui.is_enabled();
         resp.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, *on, title));
-        paint_switch(self.ui, knob, &resp, *on);
+        paint_switch(self.ui, knob, &resp, *on, enabled);
         resp.clicked()
+    }
+
+    /// A switch row that cannot be toggled, rendered in muted colors.
+    pub fn disabled_switch(&mut self, title: &str, detail: &str, on: bool) {
+        let pal = palette(self.ui.ctx());
+        let title_color = pal.text_muted;
+        let detail_color = pal.text_muted.gamma_multiply(0.85);
+        let top = self.ui.cursor().top();
+        let knob = self.row_layout(
+            None,
+            (title, title_color),
+            (detail, detail_color),
+            SWITCH_SIZE.x,
+            |ui| ui.allocate_exact_size(SWITCH_SIZE, Sense::hover()).0,
+        );
+        let row = Rect::from_min_max(
+            Pos2::new(self.ui.min_rect().left(), top),
+            Pos2::new(self.ui.min_rect().right(), self.ui.cursor().top()),
+        );
+        let resp = self.ui.interact(
+            row,
+            self.ui.scope_id().with(("switch", title)),
+            Sense::hover(),
+        );
+        resp.widget_info(|| WidgetInfo::selected(Role::Switch, false, on, title));
+        paint_switch(self.ui, knob, &resp, on, false);
     }
 
     /// Anything else, with the same space around it as the rows have.
@@ -176,13 +221,18 @@ struct RowText {
 impl RowText {
     const LINE_GAP: f32 = 3.0;
 
-    fn layout(ui: &Ui, title: &str, detail: &str, detail_color: Color32, width: f32) -> Self {
-        let pal = palette(ui.ctx());
+    fn layout(
+        ui: &Ui,
+        (title, title_color): (&str, Color32),
+        detail: &str,
+        detail_color: Color32,
+        width: f32,
+    ) -> Self {
         let line = |text: &str, font: FontId, color| {
             ui.painter().layout(text.to_owned(), font, color, width)
         };
         Self {
-            title: line(title, semibold(ui.ctx(), 13.5), pal.text_primary),
+            title: line(title, semibold(ui.ctx(), 13.5), title_color),
             detail: (!detail.is_empty())
                 .then(|| line(detail, FontId::proportional(12.5), detail_color)),
         }
@@ -204,9 +254,15 @@ impl RowText {
     }
 }
 
-fn paint_switch(ui: &Ui, rect: Rect, resp: &Response, on: bool) {
+fn paint_switch(ui: &Ui, rect: Rect, resp: &Response, on: bool, enabled: bool) {
     let pal = palette(ui.ctx());
-    let how_on = ui.ctx().animate_bool_responsive(resp.id, on);
+    let how_on = if enabled {
+        ui.ctx().animate_bool_responsive(resp.id, on)
+    } else if on {
+        1.0
+    } else {
+        0.0
+    };
     let (track_off, knob_off) = if pal.is_dark {
         (pal.bg_elevated, pal.text_muted)
     } else {
@@ -214,10 +270,17 @@ fn paint_switch(ui: &Ui, rect: Rect, resp: &Response, on: bool) {
     };
     // The gray of dark mode is light when switched on, so the knob in it has to be dark.
     let knob_on = if pal.is_dark { pal.bg_void } else { Color32::WHITE };
-    let track = track_off.lerp_to_gamma(pal.accent_text, how_on);
+    let (track, knob) = if enabled {
+        (
+            track_off.lerp_to_gamma(pal.accent_text, how_on),
+            knob_off.lerp_to_gamma(knob_on, how_on),
+        )
+    } else {
+        (track_off.gamma_multiply(0.55), knob_off.gamma_multiply(0.5))
+    };
     let round = rect.height() * 0.5;
     ui.painter().rect_filled(rect, round, track);
-    if resp.hovered() || resp.has_focus() {
+    if enabled && (resp.hovered() || resp.has_focus()) {
         ui.painter().rect_stroke(
             rect.expand(2.0),
             round + 2.0,
@@ -226,7 +289,6 @@ fn paint_switch(ui: &Ui, rect: Rect, resp: &Response, on: bool) {
         );
     }
     let x = egui::lerp((rect.left() + round)..=(rect.right() - round), how_on);
-    let knob = knob_off.lerp_to_gamma(knob_on, how_on);
     ui.painter().circle_filled(Pos2::new(x, rect.center().y), round - 4.0, knob);
 }
 

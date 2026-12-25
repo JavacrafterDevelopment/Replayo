@@ -260,9 +260,10 @@ pub struct ReplayoSettings {
     pub clips_dir: Option<String>,
     /// Let the FilmCraft editor use the graphics card for its preview, decoding and export.
     pub editor_graphics: bool,
-    /// Minimize to system tray / run quietly when window is closed.
-    pub minimize_to_tray: bool,
-    /// Launch Replayo automatically when Windows starts.
+    /// Minimize Replayo to the taskbar instead of exiting when pressing X on the window.
+    #[serde(alias = "minimizeToTray")]
+    pub minimize_to_taskbar: bool,
+    /// Launch Replayo automatically when Windows starts (MSI installs only).
     pub launch_at_startup: bool,
     /// The version in which the user kept the copy that older versions installed for all users.
     pub old_copy_kept_in: Option<String>,
@@ -280,7 +281,7 @@ impl Default for ReplayoSettings {
             theme: ThemePreference::System,
             clips_dir: None,
             editor_graphics: true,
-            minimize_to_tray: false,
+            minimize_to_taskbar: false,
             launch_at_startup: false,
             old_copy_kept_in: None,
             show_welcome_banner: true,
@@ -546,5 +547,26 @@ mod tests {
         let raw = serde_json::to_string(&settings).unwrap();
         let parsed: ReplayoSettings = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn startup_and_minimize_settings_default_off_and_accept_legacy_alias() {
+        let defaults = ReplayoSettings::default();
+        assert!(!defaults.minimize_to_taskbar);
+        assert!(!defaults.launch_at_startup);
+
+        let enabled = ReplayoSettings {
+            minimize_to_taskbar: true,
+            launch_at_startup: true,
+            ..defaults
+        };
+        let raw = serde_json::to_string(&enabled).unwrap();
+        let round_tripped: ReplayoSettings = serde_json::from_str(&raw).unwrap();
+        assert!(round_tripped.minimize_to_taskbar);
+        assert!(round_tripped.launch_at_startup);
+
+        let legacy: ReplayoSettings = serde_json::from_str(r#"{"minimizeToTray": true}"#).unwrap();
+        assert!(legacy.minimize_to_taskbar);
+        assert!(!legacy.launch_at_startup);
     }
 }

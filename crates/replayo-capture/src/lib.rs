@@ -4,6 +4,7 @@
 mod app_window;
 pub mod audio_capture;
 mod audio_timeline;
+pub mod autostart;
 pub mod game_detect;
 pub mod hotkeys;
 pub mod old_install;
