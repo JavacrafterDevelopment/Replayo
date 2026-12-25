@@ -36,7 +36,7 @@ public static class Drag {
     SetCursorPos(gx, gy); Thread.Sleep(150);
     mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(30);
     var clock = Stopwatch.StartNew(); var lag = new List<double>(); var gaps = new List<double>();
-    int lastL = r.L; double lastMove = 0; int moves = 0, n = 0; double next = 0;
+    string longs = ""; int lastL = r.L; double lastMove = 0; int moves = 0, n = 0; double next = 0;
     while (clock.ElapsedMilliseconds < ms) {
       n++; next += 4;
       // to and fro over 300 px, 1.25 px a millisecond
@@ -44,7 +44,7 @@ public static class Drag {
       SetCursorPos(x, y); mouse_event(1, 0, 0, 0, UIntPtr.Zero);
       while (clock.Elapsed.TotalMilliseconds < next) {
         GetWindowRect(h, out r); double now = clock.Elapsed.TotalMilliseconds;
-        if (r.L != lastL) { if (moves > 0) gaps.Add(now - lastMove); lastMove = now; lastL = r.L; moves++; }
+        if (r.L != lastL) { if (moves > 0) { gaps.Add(now - lastMove); if (now - lastMove > 45) longs += String.Format(" {0:0}@{1:0}", now - lastMove, now); } lastMove = now; lastL = r.L; moves++; }
         Thread.SpinWait(400);
       }
       POINT p; GetCursorPos(out p); GetWindowRect(h, out r);
@@ -55,7 +55,7 @@ public static class Drag {
     if (gaps.Count == 0) { GetWindowRect(h, out r); return "the window did not move; now at " + r.L + "," + r.T + "; dragged from " + gx + "," + gy; }
     double secs = clock.Elapsed.TotalSeconds;
     return String.Format("steps/s {0,4:0}   behind pointer px: mean {1,5:0.0} p95 {2,4:0} max {3,4:0}   time between steps ms: median {4,5:0.0} p95 {5,5:0.0} max {6,5:0}",
-      moves / secs, lag.Average(), lag[(int)(lag.Count * .95)], lag.Last(), gaps[gaps.Count / 2], gaps[(int)(gaps.Count * .95)], gaps.Last());
+      moves / secs, lag.Average(), lag[(int)(lag.Count * .95)], lag.Last(), gaps[gaps.Count / 2], gaps[(int)(gaps.Count * .95)], gaps.Last()) + "   long gaps:" + longs;
   }
 }
 '@
@@ -116,21 +116,21 @@ function Mem($what) {
   $priv = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=$($p.Id)").WorkingSetPrivate
   "RESULT {0,-34} task manager {1:0} MB, committed {2:0} MB" -f $what, ($priv/1MB), ($p.PrivateMemorySize64/1MB)
 }
-function Try-Hints($hints) {
-  "RESULT ==== $hints"
-  $env:REPLAYO_HINTS = $hints
+function Try-One($name) {
+  "RESULT ==== $name"
+  Copy-Item "$name.exe" (Get-ChildItem $New -Recurse -Filter Replayo.exe | Select-Object -First 1).FullName -Force
   $h = Open
-  [Drag]::Place($h, 1000, 640); Start-Sleep 2; Mem "$hints library"
-  Measure-Drag "$hints library" $h
-  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 232); Start-Sleep 3; Measure-Drag "$hints settings" $h
-  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 16; Mem "$hints editor"
-  Measure-Drag "$hints editor" $h
-  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 108); Start-Sleep 10; Mem "$hints library after the editor"
+  [Drag]::Place($h, 1000, 640); Start-Sleep 2
+  Measure-Drag "$name library" $h
+  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 232); Start-Sleep 3; Measure-Drag "$name settings" $h
+  [Drag]::Place($h, 1000, 640); [Drag]::Click($h, 100, 190); Start-Sleep 16
+  Measure-Drag "$name editor" $h
   Close-It
 }
+"RESULT " + (Get-CimInstance Win32_Processor).Name
 $n = Start-Process notepad -PassThru; Start-Sleep 4
 $nh = (Get-Process notepad | ? { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).MainWindowHandle
 [Drag]::Place($nh, 1000, 640); Measure-Drag "notepad" $nh
 Get-Process notepad -EA 0 | Stop-Process -Force
-foreach ($x in "performance", "usage", "32-64", "16-64", "64-128", "64-128", "16-64", "32-64", "usage", "performance") { Try-Hints $x }
+foreach ($x in "before", "after", "after", "before", "before", "after") { Try-One $x }
 exit 0

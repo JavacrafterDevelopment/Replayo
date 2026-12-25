@@ -19,23 +19,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - shell: python
+      - shell: pwsh
         run: |
-          p = 'crates/replayo-app/src/main.rs'
-          s = open(p, encoding='utf-8').read()
-          a = 'desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;'
-          assert a in s
-          s = s.replace(a, '''desc.memory_hints = match std::env::var("REPLAYO_HINTS").unwrap_or_default().as_str() {
-                "performance" => eframe::wgpu::MemoryHints::Performance,
-                "usage" | "" => eframe::wgpu::MemoryHints::MemoryUsage,
-                sizes => {
-                    let mut sizes = sizes.split('-').map(|n| n.parse::<u64>().unwrap() << 20);
-                    let (from, to) = (sizes.next().unwrap(), sizes.next().unwrap());
-                    eframe::wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: from..to }
-                }
-            };''')
-          open(p, 'w', encoding='utf-8', newline='').write(s)
-      - run: cargo build --release --locked -p replayo-app --bin Replayo
+          cargo build --release --locked -p replayo-app --bin Replayo
+          Copy-Item target/release/Replayo.exe after.exe
+          git fetch --depth 1 origin 32e9c4f0fc44d177439b0772ff4a6802e633a6f2
+          git rm -rq --cached crates vendor; Remove-Item -Recurse -Force crates, vendor
+          git checkout 32e9c4f0fc44d177439b0772ff4a6802e633a6f2 -- crates vendor Cargo.toml Cargo.lock
+          cargo build --release --locked -p replayo-app --bin Replayo
+          Copy-Item target/release/Replayo.exe before.exe
+          (Get-FileHash before.exe, after.exe).Hash
       - name: Drag both
         shell: pwsh
         timeout-minutes: 30
@@ -43,6 +36,4 @@ jobs:
         run: |
           gh release download v0.3.3 -p Replayo-windows-x64.zip
           Expand-Archive Replayo-windows-x64.zip new
-          $exe = Get-ChildItem new -Recurse -Filter Replayo.exe | Select-Object -First 1
-          Copy-Item target/release/Replayo.exe $exe.FullName -Force
           pwsh -NoProfile -File tools/tmp-drag.ps1 -New new
