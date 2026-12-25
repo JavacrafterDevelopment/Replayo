@@ -120,5 +120,21 @@ Measure-Drag "editor, on screen" $h
 [Drag]::PlaceAt($h, 1300, 10, 1000, 640); Measure-Drag "editor, over the edge" $h
 [Drag]::PlaceAt($h, 1000, 300, 1000, 640); [Drag]::Hold($h); Shot "held-editor"; [Drag]::Release(); Start-Sleep 1; Shot "after-editor"
 Close-It
-Get-Content "$data\logs\replayo.log" | Select-Object -Last 60
+"RESULT ==== replay buffer on"
+Copy-Item "$data\logs\replayo.log" first.log
+'{"onboardingCompleted":true,"capture":{"autoStartReplayBuffer":true}}' | Set-Content "$data\settings.json"
+Start-Process $exe; Start-Sleep 40
+$h = (Get-Process Replayo | ? { $_.MainWindowTitle -eq "Replayo" } | Select-Object -First 1).MainWindowHandle
+function Mem($what) { Get-Process Replayo | % { "RESULT memory {0}: working set {1:0} MB, private {2:0} MB" -f $what, ($_.WorkingSet64/1MB), ($_.PrivateMemorySize64/1MB) } }
+Mem "buffering"
+[Drag]::Place($h, 1000, 640); Measure-Drag "replay on, library" $h
+[Drag]::PlaceAt($h, 1300, 10, 1000, 640); Measure-Drag "replay on, over the edge" $h
+[Drag]::Place($h, 1000, 640); [Drag]::Click($h, 108, 524); Start-Sleep 12; Shot "clip"
+Get-ChildItem $data -Recurse -File | ? { $_.FullName -match "clips|replay-buffer" } | % { "RESULT file {0} {1:0} KB" -f $_.FullName.Substring($data.Length), ($_.Length/1KB) }
+$mp4 = Get-ChildItem $data -Recurse -Filter clip.mp4 | Select-Object -First 1
+if ($mp4) { ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames,duration -of compact $mp4.FullName }
+Mem "after the clip"
+Close-It
+Get-Content first.log | Select-Object -Last 40
+Get-Content "$data\logs\replayo.log" | Select-Object -Last 80
 exit 0
