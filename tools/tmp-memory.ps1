@@ -111,7 +111,7 @@ Measure-It "1080p buffering, full"
 Measure-It "1080p, 12 s after a clip"
 Shot "clip"
 Stop-App
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ncoder|CHOPPY|Clip saved" | % { "LOG $_" }
+Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ncoder|processor needs|CHOPPY|Clip saved" | % { "LOG $_" }
 "--- 4K"
 $4k = '"resolution":"uhd4k","videoBitrateMbps":60'
 Start-App (Settings "{$4k}"); Start-Sleep 45
@@ -122,7 +122,7 @@ Start-Sleep 14
 Measure-It "4K, 17 s after a clip" -Detail
 Stop-App
 Get-Content "$data\logs\replayo.log" -EA 0 | Select-Object -Last 60
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ncoder|CHOPPY|Clip saved" | % { "LOG $_" }
+Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ncoder|processor needs|CHOPPY|Clip saved" | % { "LOG $_" }
 "left in the buffer folder: " + (Get-ChildItem "$data\replay-buffer" -EA 0 | Measure-Object Length -Sum | % { "$($_.Count) files" })
 "--- 4K, buffer in RAM"
 Start-App (Settings "{$4k,`"bufferInMemory`":true}"); Start-Sleep 45
@@ -134,7 +134,7 @@ Start-App (Settings "{$4k,`"autoStartReplayBuffer`":false}")
 Measure-It "4K recording, 20 s"
 [W]::Key(0x78); Start-Sleep 6
 Stop-App
-Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ecording|ncoder|CHOPPY|Video:" | % { "LOG $_" }
+Get-Content "$data\logs\replayo.log" -EA 0 | Select-String "ecording|ncoder|processor needs|CHOPPY|Video:" | % { "LOG $_" }
 Stop-Process $noise -Force -EA 0
 "--- editor with the 4K clip"
 $clips = "$data\clips"
