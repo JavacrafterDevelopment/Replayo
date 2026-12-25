@@ -1,0 +1,48 @@
+name: Temporary memory check
+on:
+  push:
+    branches: [claude/project-thread-u12zxk]
+    paths: [.github/workflows/tmp-memory.yml]
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  measure:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ref: 33ce1818a058ed96077bdc7edde34e16bc75c824, buffers: "8" }
+          - { ref: f035584523c97c8f10282c3cebfcce8be4e0fb10, buffers: "4" }
+          - { ref: 37fd6657697789cdf01a7cf42e6e19b6a06b8e8b, buffers: "3" }
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}", path: app }
+      - uses: actions/checkout@v4
+        with: { path: tools }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: app, shared-key: tmp-memory }
+      - name: Build
+        shell: pwsh
+        run: |
+          python tools/tools/tmp-fake-card.py app ${{ matrix.buffers }}
+          if ($LASTEXITCODE) { exit 1 }
+          cd app
+          cargo build --release --locked -p replayo-app --bin Replayo
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force C:\r | Out-Null
+          Copy-Item target/release/Replayo.exe C:\r\Replayo.exe
+          pip install -q imageio-ffmpeg
+          $ff = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          & $ff -hide_banner -loglevel error -y -f lavfi -i testsrc2=s=3840x2160:r=60 -frames:v 60 -vf "noise=alls=12:allf=t,format=yuv420p" -c:v libx264 -preset ultrafast -tune zerolatency -x264-params keyint=60:scenecut=0:slices=1:sliced-threads=0:bframes=0:repeat-headers=1 -b:v 24M -maxrate 24M -bufsize 24M -f h264 C:\r\loop.h264
+          Get-Item C:\r\loop.h264
+      - name: Measure
+        shell: pwsh
+        timeout-minutes: 15
+        run: pwsh -NoProfile -File tools/tools/tmp-memory.ps1
