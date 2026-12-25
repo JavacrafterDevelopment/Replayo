@@ -37,7 +37,7 @@ fn at_once_needed(format: VideoFormat, threads: u32) -> Result<u32, String> {
     let mut noise = 1u32;
     for y in &mut picture.y {
         noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        *y = 60 + (noise >> 25) as u8;
+        *y = 100 + (noise >> 27) as u8;
     }
     let mut now = AT_ONCE[0];
     // Nothing is left to choose after the last number.
@@ -46,19 +46,24 @@ fn at_once_needed(format: VideoFormat, threads: u32) -> Result<u32, String> {
         if encoder.pictures_at_once().is_none() {
             break;
         }
-        // The first ones only fill the encoder.
-        let (first, all) = (now + 1, 3 * now + 3);
-        let mut spent = Duration::ZERO;
-        for n in 0..all {
-            picture.y.rotate_left(2 * format.width as usize + 4);
-            let ticks = 90_000 / format.fps.max(1);
-            let started = Instant::now();
-            encoder.encode_yuv(&picture, i64::from(n * ticks), ticks)?;
-            if n >= first {
+        let ticks = 90_000 / format.fps.max(1);
+        let mut pts = 0;
+        let mut encode = |pictures: u32| -> Result<Duration, String> {
+            let mut spent = Duration::ZERO;
+            for _ in 0..pictures {
+                picture.y.rotate_left(2 * format.width as usize + 4);
+                let started = Instant::now();
+                encoder.encode_yuv(&picture, pts, ticks)?;
                 spent += started.elapsed();
+                pts += i64::from(ticks);
             }
-        }
-        let each = spent / (all - first);
+            Ok(spent / pictures)
+        };
+        // The first ones only fill the encoder. Of the others, the best of three goes, as the
+        // computer often is busy while Replayo starts.
+        encode(now + 1)?;
+        let round = now.max(2);
+        let each = encode(round)?.min(encode(round)?).min(encode(round)?);
         // A game takes its share of the processor later on.
         let enough = each.as_secs_f64() * f64::from(format.fps) < 0.65;
         log::info!(
