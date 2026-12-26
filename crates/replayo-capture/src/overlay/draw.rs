@@ -69,14 +69,17 @@ pub fn text_outline(text: &str, size: f32, x: f32, baseline: f32) -> Option<(Pat
     let glyphs = font.outline_glyphs();
     let widths = font.glyph_metrics(size, LocationRef::default());
     let mut pen = Pen { path: PathBuilder::new(), x, baseline };
+    let fallback = font.charmap().map('?');
     for c in text.chars() {
-        let id = font.charmap().map(c)?;
+        let Some(id) = font.charmap().map(c).or(fallback) else {
+            continue;
+        };
         if let Some(glyph) = glyphs.get(id) {
-            glyph
-                .draw(DrawSettings::unhinted(size, LocationRef::default()), &mut pen)
-                .ok()?;
+            let _ = glyph.draw(DrawSettings::unhinted(size, LocationRef::default()), &mut pen);
         }
-        pen.x += widths.advance_width(id)?;
+        if let Some(advance) = widths.advance_width(id) {
+            pen.x += advance;
+        }
     }
     Some((pen.path.finish()?, pen.x - x))
 }

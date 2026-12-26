@@ -17,6 +17,7 @@ mod stats;
 mod stem_buffer;
 pub mod system_info;
 mod thread_priority;
+pub mod tray;
 pub mod video_capture;
 mod video_pipeline;
 #[cfg(windows)]
@@ -46,7 +47,9 @@ use ring::{PlainRecordingSession, ReplayRingBuffer, ReplaySnapshot};
 use spool::Spool;
 use stats::{Repeating, stats};
 use system_info::Load;
-use video_capture::{ScreenCapturer, YuvPlanes, hardware_encoder, hardware_encoder_is_expected};
+use video_capture::{
+    CaptureTarget, ScreenCapturer, YuvPlanes, hardware_encoder, hardware_encoder_is_expected,
+};
 use video_pipeline::{FrameJob, VideoFormat, VideoPipeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +355,7 @@ struct CoordinatorRuntime {
     clock_start: Instant,
     capturer: ScreenCapturer,
     last_frame: Option<Arc<YuvPlanes>>,
+    last_target_pid: Option<u32>,
     /// Grid position of the screen image that the next capture call returns.
     capturing_slot: Option<u64>,
     due_clips: Vec<DueClip>,
@@ -421,6 +425,19 @@ fn resolve_target_info(st: &SharedState) -> (Option<u32>, String, String) {
     (None, "Desktop Capture".to_owned(), "desktop.exe".to_owned())
 }
 
+fn resolve_capture_target(st: &SharedState) -> Option<CaptureTarget> {
+    if let Some(ov) = &st.target_override {
+        return Some(CaptureTarget {
+            pid: ov.pid,
+            hwnd: ov.hwnd,
+        });
+    }
+    st.detected_game.as_ref().map(|det| CaptureTarget {
+        pid: det.pid,
+        hwnd: det.hwnd,
+    })
+}
+
 fn run_capture_coordinator(
     shared: Arc<Mutex<SharedState>>,
     ring: Arc<Mutex<ReplayRingBuffer>>,
@@ -437,6 +454,7 @@ fn run_capture_coordinator(
         clock_start,
         capturer: ScreenCapturer::new(),
         last_frame: None,
+        last_target_pid: None,
         capturing_slot: None,
         due_clips: Vec::new(),
         overlay: Overlay::start(),
@@ -585,7 +603,14 @@ fn request_clip(
     rt: &mut CoordinatorRuntime,
     from_hotkey: bool,
 ) {
-    let wanted = from_hotkey && shared.lock().is_ok_and(|st| st.settings.capture.clip_overlay);
+    let (wanted, game_name) = shared
+        .lock()
+        .ok()
+        .map(|st| {
+            let (_, name, _) = resolve_target_info(&st);
+            (from_hotkey && st.settings.capture.clip_overlay, name)
+        })
+        .unwrap_or((false, String::new()));
     let overlay = wanted.then(|| rt.overlay.clone());
     let buffered = ring.lock().map_or(0, |r| r.buffered_duration_ms());
     log::info!(
@@ -596,7 +621,10 @@ fn request_clip(
     if let Some(overlay) = &overlay {
         overlay.show(match buffered {
             0 => Notice::NothingToSave,
-            ms => Notice::Clip(((ms + 500) / 1000).max(1) as u32),
+            ms => Notice::Clip {
+                seconds: ((ms + 500) / 1000).max(1) as u32,
+                game_name,
+            },
         });
     }
     let requested = Instant::now();
@@ -672,7 +700,7 @@ fn watch_games_and_audio(
     let mut capturing = None;
     while !stop.load(Ordering::Relaxed) {
         if last_look.is_none_or(|at| at.elapsed() >= Duration::from_millis(650)) {
-            refresh_game_and_discord(shared);
+            refresh_game_and_discord(shared, ring);
             last_look = Some(Instant::now());
         }
         let Ok(wanted) = shared.lock().map(|st| {
@@ -764,7 +792,7 @@ fn log_game(game: Option<&DetectedGame>) {
     }
 }
 
-fn refresh_game_and_discord(shared: &Mutex<SharedState>) {
+fn refresh_game_and_discord(shared: &Mutex<SharedState>, ring: &Mutex<ReplayRingBuffer>) {
     let (custom_rules, discord_procs, prev_game_pid) = {
         let Ok(st) = shared.lock() else {
             return;
@@ -777,26 +805,35 @@ fn refresh_game_and_discord(shared: &Mutex<SharedState>) {
     };
 
     let started = Instant::now();
-    let next_game = detect_active_game(&custom_rules);
+    let next_game = detect_active_game(&custom_rules, prev_game_pid);
     let open_voice_apps = find_open_voice_apps(&discord_procs);
     if started.elapsed() > Duration::from_secs(1) {
         log::warn!("Looking for games took {} ms", started.elapsed().as_millis());
     }
     let next_discord = open_voice_apps.first().map(|app| app.pid);
 
+    let mut clear_buffer = false;
     if let Ok(mut st) = shared.lock() {
         if st.discord_pid != next_discord {
             log_voice_apps(&open_voice_apps);
         }
         st.discord_pid = next_discord;
         st.open_voice_apps = open_voice_apps;
-        if next_game.as_ref().map(|g| g.pid) != prev_game_pid {
+        let next_pid = next_game.as_ref().map(|g| g.pid);
+        if next_pid != prev_game_pid {
             log_game(next_game.as_ref());
+            if next_pid.is_some() && st.recording.is_none() && st.target_override.is_none() {
+                clear_buffer = true;
+            }
             st.detected_game = next_game.clone();
             st.events.push_back(CaptureEvent::GameChanged(next_game));
         } else if next_game.is_some() {
             st.detected_game = next_game;
         }
+    }
+    if clear_buffer && let Ok(mut r) = ring.lock() {
+        log::info!("Clearing pre-game frames from the replay buffer");
+        r.clear_all();
     }
 }
 
@@ -961,11 +998,24 @@ fn capture_video_tick(
         thread::sleep(start.saturating_sub(elapsed));
     }
 
+    let (target, is_recording) = shared
+        .lock()
+        .ok()
+        .map(|st| (resolve_capture_target(&st), st.recording.is_some()))
+        .unwrap_or((None, false));
+    let target_pid = target.map(|t| t.pid);
+    if target_pid != rt.last_target_pid {
+        rt.last_target_pid = target_pid;
+        if !is_recording {
+            rt.last_frame = None;
+        }
+    }
+
     let size = |src_w, src_h| {
         let (width, height) = settings.resolution.resolve(src_w, src_h);
         ((width & !1).max(16), (height & !1).max(16))
     };
-    let captured = rt.capturer.capture(None, interval / 2, size);
+    let captured = rt.capturer.capture(target, interval / 2, size);
     let captured_slot = rt.capturing_slot.replace(slot);
     let changed = matches!(captured, Ok(Some(_)));
     let failed = captured.is_err();
@@ -992,7 +1042,7 @@ fn capture_video_tick(
 
     let (width, height) = rt.last_frame.as_ref().map_or_else(
         || {
-            let (src_w, src_h) = rt.capturer.fallback_dimensions(None);
+            let (src_w, src_h) = rt.capturer.fallback_dimensions(target);
             size(src_w, src_h)
         },
         |f| (f.width, f.height),

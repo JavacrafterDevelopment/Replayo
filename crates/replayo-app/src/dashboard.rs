@@ -51,11 +51,16 @@ pub struct DashboardState {
     pub sort: ClipSort,
     pub rename_target: Option<(String, String)>,
     pub confirm_delete: Option<String>,
-    previews: ClipPreviews,
+}
+
+impl Default for DashboardState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DashboardState {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new() -> Self {
         Self {
             filter_tab: FilterTab::All,
             selected_game: None,
@@ -63,22 +68,18 @@ impl DashboardState {
             sort: ClipSort::Newest,
             rename_target: None,
             confirm_delete: None,
-            previews: ClipPreviews::new(ctx),
         }
-    }
-
-    pub fn invalidate_clip(&mut self, clip_id: &str) {
-        self.previews.forget(clip_id);
     }
 }
 
 pub fn show_dashboard(
     ui: &mut Ui,
     state: &mut DashboardState,
+    previews: &mut ClipPreviews,
     library: &ClipLibrary,
     capture_status: &CaptureStatus,
 ) -> Option<DashboardAction> {
-    state.previews.poll(ui.ctx());
+    previews.poll(ui.ctx());
     let mut action = None;
 
     let kind_filter = match state.filter_tab {
@@ -113,11 +114,11 @@ pub fn show_dashboard(
             let origin = ui.min_rect().min;
             for row in &rows {
                 if row.top < viewport.bottom() && row.top + row.height(grid) > viewport.top() {
-                    show_grid_row(ui, state, row, origin, grid, &mut action);
+                    show_grid_row(ui, state, previews, row, origin, grid, &mut action);
                 }
             }
         });
-    state.previews.unload_unused(ui.ctx().cumulative_frame_nr());
+    previews.unload_unused(ui.ctx().cumulative_frame_nr());
 
     action
 }
@@ -222,6 +223,7 @@ fn grid_rows<'a>(sections: &'a [ClipSection<'a>], grid: GridSize) -> (Vec<GridRo
 fn show_grid_row(
     ui: &mut Ui,
     state: &mut DashboardState,
+    previews: &mut ClipPreviews,
     row: &GridRow<'_>,
     origin: Pos2,
     grid: GridSize,
@@ -265,7 +267,7 @@ fn show_grid_row(
     let cards_top = if captions.is_empty() { top } else { top + CAPTION_HEIGHT };
     for (column, clip) in clips.iter().enumerate() {
         let min = Pos2::new(origin.x + grid.column_x(column), cards_top);
-        show_clip_card(ui, state, clip, Rect::from_min_size(min, grid.card), action);
+        show_clip_card(ui, state, previews, clip, Rect::from_min_size(min, grid.card), action);
     }
 }
 
@@ -381,6 +383,7 @@ fn show_filter_toolbar(
 fn show_clip_card(
     ui: &mut Ui,
     state: &mut DashboardState,
+    previews: &mut ClipPreviews,
     clip: &ClipEntry,
     card: Rect,
     action: &mut Option<DashboardAction>,
@@ -398,7 +401,7 @@ fn show_clip_card(
     let hover_t = resp
         .hover_pos()
         .map(|pos| ((pos.x - picture.left()) / picture.width()).clamp(0.0, 1.0));
-    let preview = state.previews.show(clip, hover_t.is_some(), ui.ctx().cumulative_frame_nr());
+    let preview = previews.show(clip, hover_t.is_some(), ui.ctx().cumulative_frame_nr());
     draw_picture(ui, picture, hover_t, preview, clip);
     let hovered = ui.rect_contains_pointer(card);
     if resp.clicked() {
@@ -412,7 +415,7 @@ fn show_clip_card(
 }
 
 /// The part of a `source`-sized picture that fills `target` without stretching it.
-fn cover_uv(source: Vec2, target: Vec2) -> Rect {
+pub(crate) fn cover_uv(source: Vec2, target: Vec2) -> Rect {
     let scale = (target.x / source.x.max(1.0)).max(target.y / source.y.max(1.0));
     let shown = target / (source * scale).max(Vec2::splat(1.0));
     Rect::from_center_size(Pos2::new(0.5, 0.5), shown.min(Vec2::splat(1.0)))

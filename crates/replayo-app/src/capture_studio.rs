@@ -535,6 +535,7 @@ mod tests {
                 resolution: (3840, 2160),
                 accent: [0; 3],
                 from_catalog: false,
+                hwnd: 0,
             }),
             open_voice_apps: vec![DetectedVoiceApp {
                 name: "Discord".into(),

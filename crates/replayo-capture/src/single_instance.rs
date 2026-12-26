@@ -39,8 +39,8 @@ mod win {
     };
     use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SW_RESTORE, SetForegroundWindow, ShowWindow,
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
@@ -129,6 +129,9 @@ mod win {
         };
         // SAFETY: plain window-management calls; a stale handle only makes them fail.
         unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
@@ -137,16 +140,30 @@ mod win {
         true
     }
 
+    fn window_title(hwnd: HWND) -> String {
+        // SAFETY: Read-only window title length query.
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 || len > 128 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        // SAFETY: `buf` has capacity `len + 1` for the title and NUL terminator.
+        let written = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..written.max(0) as usize])
+    }
+
     unsafe extern "system" fn find_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `lparam` is the `Search` passed by `show_running_window`, alive for this call.
         let search = unsafe { &mut *(lparam.0 as *mut Search) };
         let mut pid = 0u32;
-        // SAFETY: `pid` is a valid out pointer; the other calls only read window state.
-        let titled_and_visible = unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0
-        };
-        if titled_and_visible && search.pids.contains(&pid) {
+        // SAFETY: `pid` is a valid out pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if !search.pids.contains(&pid) {
+            return BOOL(1);
+        }
+        // Replayo's main window is titled "Replayo" even while hidden in the system tray;
+        // overlay, splash, and tray helper windows have empty titles.
+        if window_title(hwnd) == "Replayo" {
             search.found = Some(hwnd);
             return BOOL(0);
         }
