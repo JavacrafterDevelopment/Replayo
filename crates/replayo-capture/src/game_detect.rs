@@ -258,10 +258,10 @@ mod win {
             if prev_game_pid == Some(w.pid) {
                 w.is_fullscreen = true;
             }
-            if let Some(game) = game_in(&w, custom_rules) {
-                if game.from_catalog || prev_game_pid == Some(w.pid) {
-                    return Some(game);
-                }
+            if let Some(game) = game_in(&w, custom_rules)
+                && (game.from_catalog || prev_game_pid == Some(w.pid))
+            {
+                return Some(game);
             }
         }
         None

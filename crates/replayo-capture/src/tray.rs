@@ -16,7 +16,7 @@ pub enum TrayAction {
 pub struct SystemTray {
     actions: Arc<Mutex<VecDeque<TrayAction>>>,
     #[cfg(windows)]
-    inner: Option<win::TrayHandle>,
+    _inner: Option<win::TrayHandle>,
 }
 
 impl SystemTray {
@@ -25,13 +25,13 @@ impl SystemTray {
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let actions = Arc::new(Mutex::new(VecDeque::new()));
         #[cfg(windows)]
-        let inner = win::start(Arc::clone(&actions), wake);
+        let _inner = win::start(Arc::clone(&actions), wake);
         #[cfg(not(windows))]
         let _ = wake;
         Self {
             actions,
             #[cfg(windows)]
-            inner,
+            _inner,
         }
     }
 
