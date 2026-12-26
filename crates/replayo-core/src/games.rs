@@ -20,6 +20,9 @@ pub struct DetectedGame {
     pub resolution: (u32, u32),
     pub accent: [u8; 3],
     pub from_catalog: bool,
+    /// Native window handle (`HWND`) for per-window capture; `0` when unavailable.
+    #[serde(default)]
+    pub hwnd: isize,
 }
 
 /// Built-in game catalog so Replayo immediately recognizes popular titles like Medal.tv.
@@ -151,6 +154,7 @@ pub fn classify_process(
                 resolution,
                 accent: [124, 92, 252],
                 from_catalog: false,
+                hwnd: 0,
             });
         }
     }
@@ -173,6 +177,7 @@ pub fn classify_process(
                 resolution,
                 accent: [92, 184, 92],
                 from_catalog: true,
+                hwnd: 0,
             });
         }
         return None;
@@ -191,6 +196,7 @@ pub fn classify_process(
                 resolution,
                 accent: entry.accent,
                 from_catalog: true,
+                hwnd: 0,
             });
         }
     }
@@ -208,6 +214,7 @@ pub fn classify_process(
             resolution,
             accent: [245, 166, 35],
             from_catalog: false,
+            hwnd: 0,
         });
     }
 
@@ -223,6 +230,7 @@ pub fn classify_process(
             resolution,
             accent: [245, 166, 35],
             from_catalog: false,
+            hwnd: 0,
         });
     }
 

@@ -458,7 +458,15 @@ pub fn create_h264_encoder(
     Ok(Box::new(enc))
 }
 
-/// Stateful screen capturer matching the monitor containing an optional target window handle.
+/// Target process/window for game-only capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureTarget {
+    pub pid: u32,
+    pub hwnd: isize,
+}
+
+/// Stateful screen capturer matching either a specific game window (via Windows Graphics Capture
+/// with foreground-gated DXGI fallback) or the primary display when no game is active.
 #[derive(Default)]
 pub struct ScreenCapturer {
     #[cfg(windows)]
@@ -470,28 +478,25 @@ impl ScreenCapturer {
         Self::default()
     }
 
-    /// Starts capturing the monitor displaying `target_hwnd` (or the primary display), waiting up to
-    /// `wait` for a new image, and returns the image the *previous* call started capturing. The
-    /// graphics card gets the time in between to copy it: waiting for that copy right away would
-    /// stall for as long as the game keeps the card busy.
+    /// Captures the target game window (using per-window WGC so Alt+Tab never leaks desktop
+    /// frames, falling back to foreground-gated DXGI if WGC cannot capture the window), or the
+    /// primary display when `target` is `None`.
     ///
-    /// The image is converted straight from the graphics card's copy to the size that `size` gives
-    /// for the size of the screen.
-    ///
-    /// `Ok(None)` means the screen had not changed.
+    /// Returns `Ok(None)` when no new frame is available, or when a target game is minimized or
+    /// unfocused in DXGI fallback mode so the caller holds the last game frame.
     pub fn capture(
         &mut self,
-        target_hwnd: Option<isize>,
+        target: Option<CaptureTarget>,
         wait: Duration,
         size: impl Fn(u32, u32) -> (u32, u32),
     ) -> Result<Option<Arc<YuvPlanes>>, String> {
         #[cfg(windows)]
         {
-            self.win.capture(target_hwnd, wait, &size)
+            self.win.capture(target, wait, &size)
         }
         #[cfg(not(windows))]
         {
-            let _ = (target_hwnd, wait, size);
+            let _ = (target, wait, size);
             Ok(None)
         }
     }
@@ -502,14 +507,14 @@ impl ScreenCapturer {
         self.win.pause();
     }
 
-    pub fn fallback_dimensions(&self, target_hwnd: Option<isize>) -> (u32, u32) {
+    pub fn fallback_dimensions(&self, target: Option<CaptureTarget>) -> (u32, u32) {
         #[cfg(windows)]
         {
-            win::monitor_dimensions(target_hwnd)
+            win::monitor_dimensions(target.map(|t| t.hwnd))
         }
         #[cfg(not(windows))]
         {
-            let _ = target_hwnd;
+            let _ = target;
             (1920, 1080)
         }
     }
@@ -526,6 +531,12 @@ mod win {
     use std::time::{Duration, Instant};
 
     use replayo_core::mp4_mux::{EncodedVideoPacket, annexb_to_avcc};
+    use windows::Graphics::Capture::{
+        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    };
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::{HMODULE, HWND, RECT, RPC_E_CHANGED_MODE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -560,10 +571,16 @@ mod win {
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::System::WinRT::Direct3D11::{
+        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+    };
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::{HRESULT, Interface, PWSTR};
 
-    use super::{BgraScaler, BgraView, VideoEncoder, YuvPlanes};
+    use super::{BgraScaler, BgraView, CaptureTarget, VideoEncoder, YuvPlanes};
+    use crate::game_detect::{is_pid_foreground, is_window_minimized};
     use crate::stats::{Repeating, stats};
 
     pub fn monitor_dimensions(target_hwnd: Option<isize>) -> (u32, u32) {
@@ -603,12 +620,96 @@ mod win {
 
     /// Frames captured with GDI after Desktop Duplication failed, before trying it again.
     const RETRY_AFTER: u32 = 30;
+    /// How long to wait for a first WGC frame from a foreground game before falling back to
+    /// foreground-gated DXGI (e.g., for legacy exclusive-fullscreen titles).
+    const WGC_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    struct WgcSession {
+        hwnd: isize,
+        d3d_device: IDirect3DDevice,
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+        size: SizeInt32,
+        started_at: Instant,
+        ever_got_frame: bool,
+    }
+
+    impl Drop for WgcSession {
+        fn drop(&mut self) {
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+        }
+    }
+
+    fn ensure_winrt_init() {
+        // SAFETY: Initializing WinRT multithreaded apartment on the capture thread.
+        let res = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        if let Err(err) = res
+            && err.code() != RPC_E_CHANGED_MODE
+        {
+            log::warn!("WinRT RoInitialize failed: {err}");
+        }
+    }
+
+    fn open_wgc_session(device: &ID3D11Device, hwnd: isize) -> Result<WgcSession, String> {
+        ensure_winrt_init();
+        let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
+        // SAFETY: Valid `IDXGIDevice` COM interface.
+        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev) }
+            .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?;
+        let d3d_device: IDirect3DDevice = inspectable
+            .cast()
+            .map_err(|e| format!("IDirect3DDevice cast: {e}"))?;
+
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .map_err(|e| format!("IGraphicsCaptureItemInterop factory: {e}"))?;
+        let win_hwnd = HWND(hwnd as *mut c_void);
+        // SAFETY: `win_hwnd` is a game window handle obtained from `EnumWindows` / `GetForegroundWindow`.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(win_hwnd) }
+            .map_err(|e| format!("CreateForWindow: {e}"))?;
+        let raw_size = item.Size().map_err(|e| format!("item.Size: {e}"))?;
+        let size = SizeInt32 {
+            Width: raw_size.Width.max(1),
+            Height: raw_size.Height.max(1),
+        };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &d3d_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|e| format!("CreateFreeThreaded: {e}"))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| format!("CreateCaptureSession: {e}"))?;
+        // Disable the yellow capture border on Windows 11 when permitted.
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        session
+            .StartCapture()
+            .map_err(|e| format!("StartCapture: {e}"))?;
+        log::info!("Started per-window WGC capture for hwnd {hwnd:#x} ({}x{})", size.Width, size.Height);
+        Ok(WgcSession {
+            hwnd,
+            d3d_device,
+            pool,
+            session,
+            size,
+            started_at: Instant::now(),
+            ever_got_frame: false,
+        })
+    }
 
     #[derive(Default)]
     pub struct WinScreenCapturer {
         device: Option<ID3D11Device>,
         ctx: Option<ID3D11DeviceContext>,
         dupl: Option<IDXGIOutputDuplication>,
+        wgc: Option<WgcSession>,
+        /// Window handle where WGC failed or timed out without frames; uses foreground-gated DXGI.
+        wgc_failed_hwnd: Option<isize>,
+        last_target: Option<CaptureTarget>,
         /// Two CPU-readable copies: one is being filled while the other is read.
         staging: [Option<Staging>; 2],
         filling: usize,
@@ -632,6 +733,143 @@ mod win {
 
     impl WinScreenCapturer {
         pub fn capture(
+            &mut self,
+            target: Option<CaptureTarget>,
+            wait: Duration,
+            size: &dyn Fn(u32, u32) -> (u32, u32),
+        ) -> Result<Option<Arc<YuvPlanes>>, String> {
+            if target != self.last_target {
+                self.copied = false;
+                self.gdi_frame = None;
+                if target.map(|t| t.hwnd) != self.last_target.map(|t| t.hwnd) {
+                    self.wgc = None;
+                    self.wgc_failed_hwnd = None;
+                }
+                self.last_target = target;
+            }
+
+            match target {
+                Some(target) if target.hwnd != 0 => self.capture_game_window(target, wait, size),
+                Some(target) => {
+                    // No HWND known yet: only capture monitor if that PID is foreground.
+                    if !is_pid_foreground(target.pid) {
+                        return Ok(None);
+                    }
+                    self.wgc = None;
+                    self.capture_monitor(Some(target.hwnd), wait, size)
+                }
+                None => {
+                    self.wgc = None;
+                    self.capture_monitor(None, wait, size)
+                }
+            }
+        }
+
+        fn capture_game_window(
+            &mut self,
+            target: CaptureTarget,
+            wait: Duration,
+            size: &dyn Fn(u32, u32) -> (u32, u32),
+        ) -> Result<Option<Arc<YuvPlanes>>, String> {
+            // While minimized (e.g., Alt+Tab out of exclusive fullscreen), hold the last game
+            // frame and never capture desktop or other apps.
+            if is_window_minimized(target.hwnd) {
+                self.copied = false;
+                self.gdi_frame = None;
+                return Ok(None);
+            }
+
+            if self.wgc_failed_hwnd != Some(target.hwnd) {
+                match self.capture_wgc(target, size) {
+                    Ok(Some(frame)) => return Ok(Some(frame)),
+                    Ok(None) => {
+                        if let Some(wgc) = &self.wgc
+                            && !wgc.ever_got_frame
+                            && wgc.started_at.elapsed() >= WGC_FIRST_FRAME_TIMEOUT
+                            && is_pid_foreground(target.pid)
+                        {
+                            log::warn!(
+                                "WGC produced no frames for hwnd {:#x}; falling back to foreground-gated DXGI",
+                                target.hwnd
+                            );
+                            self.wgc = None;
+                            self.wgc_failed_hwnd = Some(target.hwnd);
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "WGC unavailable for hwnd {:#x} ({err}); falling back to foreground-gated DXGI",
+                            target.hwnd
+                        );
+                        self.wgc = None;
+                        self.wgc_failed_hwnd = Some(target.hwnd);
+                    }
+                }
+            }
+
+            // DXGI fallback for a game window: only capture when that game is actually foreground.
+            if !is_pid_foreground(target.pid) {
+                self.copied = false;
+                self.gdi_frame = None;
+                return Ok(None);
+            }
+            self.capture_monitor(Some(target.hwnd), wait, size)
+        }
+
+        fn capture_wgc(
+            &mut self,
+            target: CaptureTarget,
+            size: &dyn Fn(u32, u32) -> (u32, u32),
+        ) -> Result<Option<Arc<YuvPlanes>>, String> {
+            self.ensure_d3d_device()?;
+            if self.wgc.as_ref().is_none_or(|w| w.hwnd != target.hwnd) {
+                let device = self.device.as_ref().ok_or("missing D3D11 device")?;
+                self.wgc = Some(open_wgc_session(device, target.hwnd)?);
+            }
+
+            let earlier_copy = std::mem::take(&mut self.copied).then_some(self.filling);
+            let mut latest = None;
+            if let Some(wgc) = &self.wgc {
+                while let Ok(frame) = wgc.pool.TryGetNextFrame() {
+                    if let Some(prev) = latest.replace(frame) {
+                        let _ = prev.Close();
+                    }
+                }
+            }
+            if let Some(frame) = latest {
+                let content = frame.ContentSize().map_err(|e| format!("ContentSize: {e}"))?;
+                if let Some(wgc) = &mut self.wgc {
+                    wgc.ever_got_frame = true;
+                    if content != wgc.size && content.Width > 0 && content.Height > 0 {
+                        let _ = wgc.pool.Recreate(
+                            &wgc.d3d_device,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            2,
+                            content,
+                        );
+                        wgc.size = content;
+                    }
+                }
+                let surface = frame.Surface().map_err(|e| format!("frame.Surface: {e}"))?;
+                let access: IDirect3DDxgiInterfaceAccess = surface
+                    .cast()
+                    .map_err(|e| format!("IDirect3DDxgiInterfaceAccess: {e}"))?;
+                // SAFETY: `surface` wraps a D3D11 BGRA texture produced by WGC frame pool.
+                let tex: ID3D11Texture2D = unsafe { access.GetInterface() }
+                    .map_err(|e| format!("GetInterface ID3D11Texture2D: {e}"))?;
+                self.copy_to_staging(&tex)?;
+                let _ = frame.Close();
+            }
+
+            match earlier_copy {
+                Some(index) => self.read_copy(index, size).map(Some),
+                None => Ok(None),
+            }
+        }
+
+        fn capture_monitor(
             &mut self,
             target_hwnd: Option<isize>,
             wait: Duration,
@@ -684,6 +922,9 @@ mod win {
 
         /// Lets go of everything as large as a picture, and of what the graphics driver holds.
         pub fn pause(&mut self) {
+            self.wgc = None;
+            self.wgc_failed_hwnd = None;
+            self.last_target = None;
             self.dupl = None;
             self.ctx = None;
             self.device = None;
@@ -712,35 +953,41 @@ mod win {
             frame
         }
 
-        fn ensure_dxgi(&mut self, mon: HMONITOR) -> Result<(), String> {
-            if self.device.is_none() || self.ctx.is_none() {
-                let mut dev = None;
-                let mut ctx = None;
-                // SAFETY: Standard Direct3D 11 device creation with null adapter (default GPU).
-                unsafe {
-                    D3D11CreateDevice(
-                        None,
-                        D3D_DRIVER_TYPE_HARDWARE,
-                        HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        None,
-                        D3D11_SDK_VERSION,
-                        Some(&mut dev),
-                        None,
-                        Some(&mut ctx),
-                    )
-                }
-                .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-                // A game that keeps the graphics card full would otherwise make the small copies of
-                // the screen wait their turn.
-                if let Some(dxgi) = dev.as_ref().and_then(|d| d.cast::<IDXGIDevice>().ok()) {
-                    // SAFETY: Valid `IDXGIDevice`; 7 is the highest relative priority.
-                    let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
-                }
-                log::debug!("Direct3D device for screen capture created");
-                self.device = dev;
-                self.ctx = ctx;
+        fn ensure_d3d_device(&mut self) -> Result<(), String> {
+            if self.device.is_some() && self.ctx.is_some() {
+                return Ok(());
             }
+            let mut dev = None;
+            let mut ctx = None;
+            // SAFETY: Standard Direct3D 11 device creation with null adapter (default GPU).
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            }
+            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+            // A game that keeps the graphics card full would otherwise make the small copies of
+            // the screen wait their turn.
+            if let Some(dxgi) = dev.as_ref().and_then(|d| d.cast::<IDXGIDevice>().ok()) {
+                // SAFETY: Valid `IDXGIDevice`; 7 is the highest relative priority.
+                let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
+            }
+            log::debug!("Direct3D device for screen capture created");
+            self.device = dev;
+            self.ctx = ctx;
+            Ok(())
+        }
+
+        fn ensure_dxgi(&mut self, mon: HMONITOR) -> Result<(), String> {
+            self.ensure_d3d_device()?;
 
             if self.dupl.is_some() {
                 return Ok(());

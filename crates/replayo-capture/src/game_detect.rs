@@ -11,6 +11,7 @@ use replayo_core::{CustomGameRule, DetectedGame};
 #[derive(Clone, Debug)]
 pub struct RunningWindow {
     pub pid: u32,
+    pub hwnd: isize,
     pub exe_name: String,
     pub exe_path: String,
     pub title: String,
@@ -47,17 +48,47 @@ pub fn friendly_voice_app_name(exe_name: &str) -> String {
     }
 }
 
-/// Detects the active game (checks foreground window first, and if Replayo or desktop shell
-/// is focused, checks visible running game windows) without calling `OpenProcess`.
-pub fn detect_active_game(custom_rules: &[CustomGameRule]) -> Option<DetectedGame> {
+/// Detects the active game (foreground window first, then visible game windows, then minimized
+/// game windows so Alt+Tabbing out of exclusive fullscreen keeps tracking the game) without
+/// calling `OpenProcess`.
+pub fn detect_active_game(
+    custom_rules: &[CustomGameRule],
+    prev_game_pid: Option<u32>,
+) -> Option<DetectedGame> {
     #[cfg(windows)]
     {
-        win::detect_active_game_win(custom_rules)
+        win::detect_active_game_win(custom_rules, prev_game_pid)
     }
     #[cfg(not(windows))]
     {
-        let _ = custom_rules;
+        let _ = (custom_rules, prev_game_pid);
         None
+    }
+}
+
+/// Returns true when the given native window handle is currently minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        win::is_window_minimized_win(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// Returns true when the foreground window belongs to `pid`.
+pub fn is_pid_foreground(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        win::is_pid_foreground_win(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -106,6 +137,7 @@ mod win {
     use crate::app_window::{is_app_window, is_part_of_windows};
     use replayo_core::{CustomGameRule, DetectedGame, classify_process};
     use std::collections::{HashMap, HashSet};
+    use std::ffi::c_void;
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -119,6 +151,26 @@ mod win {
         GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
     use windows::core::BOOL;
+
+    pub fn is_window_minimized_win(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        // SAFETY: Read-only Win32 minimized check; invalid handles return false.
+        unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() }
+    }
+
+    pub fn is_pid_foreground_win(pid: u32) -> bool {
+        // SAFETY: Read-only Win32 foreground window lookup.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        // SAFETY: Valid out pointer to stack `u32`.
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+        fg_pid == pid
+    }
 
     /// Captures a read-only OS process table snapshot (`pid -> (parent_pid, exe_name)`).
     /// Never opens handles to any target process (`OpenProcess` is not called), ensuring
@@ -168,8 +220,12 @@ mod win {
             .collect()
     }
 
-    pub fn detect_active_game_win(custom_rules: &[CustomGameRule]) -> Option<DetectedGame> {
+    pub fn detect_active_game_win(
+        custom_rules: &[CustomGameRule],
+        prev_game_pid: Option<u32>,
+    ) -> Option<DetectedGame> {
         let procs = snapshot_processes();
+        // Pass 1: foreground window.
         // SAFETY: Win32 foreground window query is read-only.
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_invalid()
@@ -179,11 +235,11 @@ mod win {
             return Some(game);
         }
 
-        // If the foreground window is Replayo, Discord, or browser while a game runs in background,
-        // inspect visible windows so the user still sees their active game detected.
+        // Pass 2: visible non-minimized windows (borderless/windowed games behind Discord/browser).
+        let windows = list_windows_with_procs(&procs, true);
         let mut best: Option<DetectedGame> = None;
-        for (_, w) in list_visible_windows_with_procs(&procs) {
-            if let Some(game) = game_in(&w, custom_rules) {
+        for (_, w) in windows.iter().filter(|(hwnd, _)| !is_iconic(*hwnd)) {
+            if let Some(game) = game_in(w, custom_rules) {
                 if game.from_catalog || game.is_fullscreen {
                     return Some(game);
                 }
@@ -192,11 +248,32 @@ mod win {
                 }
             }
         }
-        best
+        if best.is_some() {
+            return best;
+        }
+
+        // Pass 3: minimized windows (e.g., exclusive-fullscreen game minimized during Alt+Tab).
+        // Keep tracking the game so Replayo does not switch to "Desktop Capture" mid-Alt-Tab.
+        for (_, mut w) in windows.into_iter().filter(|(hwnd, _)| is_iconic(*hwnd)) {
+            if prev_game_pid == Some(w.pid) {
+                w.is_fullscreen = true;
+            }
+            if let Some(game) = game_in(&w, custom_rules) {
+                if game.from_catalog || prev_game_pid == Some(w.pid) {
+                    return Some(game);
+                }
+            }
+        }
+        None
+    }
+
+    fn is_iconic(hwnd: HWND) -> bool {
+        // SAFETY: Read-only minimized window check.
+        unsafe { IsIconic(hwnd).as_bool() }
     }
 
     fn game_in(window: &RunningWindow, custom_rules: &[CustomGameRule]) -> Option<DetectedGame> {
-        classify_process(
+        let mut game = classify_process(
             &window.exe_name,
             &window.exe_path,
             &window.title,
@@ -204,12 +281,14 @@ mod win {
             window.is_fullscreen,
             window.resolution,
             custom_rules,
-        )
+        )?;
+        game.hwnd = window.hwnd;
+        Some(game)
     }
 
     pub fn list_visible_windows_win() -> Vec<RunningWindow> {
         let procs = snapshot_processes();
-        list_visible_windows_with_procs(&procs)
+        list_windows_with_procs(&procs, false)
             .into_iter()
             .filter(|(hwnd, _)| is_app_window(*hwnd))
             .map(|(_, window)| window)
@@ -218,14 +297,17 @@ mod win {
 
     struct EnumCtx<'a> {
         procs: &'a HashMap<u32, (u32, String)>,
+        include_minimized: bool,
         out: Vec<(HWND, RunningWindow)>,
     }
 
-    fn list_visible_windows_with_procs(
+    fn list_windows_with_procs(
         procs: &HashMap<u32, (u32, String)>,
+        include_minimized: bool,
     ) -> Vec<(HWND, RunningWindow)> {
         let mut ctx = EnumCtx {
             procs,
+            include_minimized,
             out: Vec::new(),
         };
         let ptr = (&mut ctx as *mut EnumCtx<'_>) as isize;
@@ -235,10 +317,11 @@ mod win {
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `lparam` was passed by `list_visible_windows_with_procs` and lives for this call.
+        // SAFETY: `lparam` was passed by `list_windows_with_procs` and lives for this call.
         let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
         // SAFETY: read-only window visibility check.
-        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if !visible || (!ctx.include_minimized && is_iconic(hwnd)) {
             return BOOL(1);
         }
         if let Some(info) = inspect_hwnd(hwnd, ctx.procs)
@@ -264,9 +347,11 @@ mod win {
             return None;
         }
         let (covers_screen, resolution) = window_bounds(hwnd);
-        let is_fullscreen = covers_screen && is_app_window(hwnd) && !is_part_of_windows(pid);
+        let is_fullscreen =
+            !is_iconic(hwnd) && covers_screen && is_app_window(hwnd) && !is_part_of_windows(pid);
         Some(RunningWindow {
             pid,
+            hwnd: hwnd.0 as isize,
             exe_name,
             exe_path: String::new(),
             title,

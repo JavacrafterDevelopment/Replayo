@@ -34,7 +34,9 @@ use eframe::egui_wgpu::WgpuSetup;
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
 use replayo_capture::audio_capture::{list_input_devices, log_audio_devices, prime_audio_host};
 use replayo_capture::single_instance::{self, Launch};
+use replayo_capture::tray::{SystemTray, TrayAction};
 use replayo_capture::{CaptureController, CaptureEvent, CaptureMode, CaptureStatus};
+use replayo_core::bundle::append_clip_to_multiclip_session;
 use replayo_core::library::{ClipEntry, ClipLibrary};
 use replayo_core::settings::{
     ReplayoSettings, ThemePreference, app_data_dir, exports_dir, is_msi_install,
@@ -47,8 +49,12 @@ use serde_json::json;
 
 use crate::capture_studio::{CaptureStudioState, StudioAction, show_capture_studio};
 use crate::dashboard::{DashboardAction, DashboardState, show_dashboard};
-use crate::editor_view::{EditorAction, EditorHostState, load_clip_into_filmcraft, show_editor_view};
+use crate::editor_view::{
+    EditorAction, EditorHostState, EditorMode, load_clip_into_filmcraft, open_multiclip_in_filmcraft,
+    show_editor_view,
+};
 use crate::filmcraft_host::{FilmcraftHost, Opened, limit_decoder_memory};
+use crate::previews::ClipPreviews;
 use crate::settings_view::{SettingsAction, SettingsViewState, show_settings_view};
 use crate::theme::{apply_theme_preference, format_duration, install_replayo_themes, palette};
 use crate::window_motion::WindowMotion;
@@ -123,6 +129,11 @@ struct StartedWith {
     just_updated: bool,
 }
 
+enum PendingEditor {
+    OpenSingleClip(Box<ClipEntry>),
+    OpenMultiClip,
+}
+
 struct ReplayoApp {
     tab: AppTab,
     /// The tab the log last named.
@@ -140,10 +151,11 @@ struct ReplayoApp {
     /// Pending startup scans; `None` once they are in or a newer library scan replaced them.
     startup_scan: Option<Receiver<StartupScan>>,
     filmcraft: FilmcraftHost,
-    /// The clip the editor tab loads next.
-    clip_to_edit: Option<ClipEntry>,
+    /// Pending action to load when the Video Editor tab is ready.
+    pending_editor: Option<PendingEditor>,
     /// The editor tab has painted its "opening" message, so creating the editor may block.
     editor_notice_shown: bool,
+    previews: ClipPreviews,
     dashboard_state: DashboardState,
     studio_state: CaptureStudioState,
     editor_state: EditorHostState,
@@ -154,6 +166,8 @@ struct ReplayoApp {
     toast: Option<ToastNotice>,
     logo_tex: Option<TextureHandle>,
     just_updated: bool,
+    tray: SystemTray,
+    hidden_to_tray: bool,
     allow_close: bool,
 }
 
@@ -444,6 +458,10 @@ fn create_replayo_app(
 
     let logo_tex = load_logo_texture(&cc.egui_ctx);
     let update_shared = SharedUpdateProgress::new(UpdateState::Idle);
+    let wake_ctx = cc.egui_ctx.clone();
+    let tray = SystemTray::start(Arc::new(move || {
+        wake_ctx.request_repaint();
+    }));
 
     let StartedWith { splash, problem, just_updated } = started_with;
     let toast = if let Some(message) = problem {
@@ -481,9 +499,10 @@ fn create_replayo_app(
         capture,
         startup_scan: Some(startup_scan),
         filmcraft: FilmcraftHost::new(panels, cc.wgpu_render_state.clone()),
-        clip_to_edit: None,
+        pending_editor: None,
         editor_notice_shown: false,
-        dashboard_state: DashboardState::new(&cc.egui_ctx),
+        previews: ClipPreviews::new(&cc.egui_ctx),
+        dashboard_state: DashboardState::new(),
         studio_state,
         editor_state: EditorHostState::default(),
         settings_state: SettingsViewState::default(),
@@ -493,6 +512,8 @@ fn create_replayo_app(
         toast,
         logo_tex,
         just_updated,
+        tray,
+        hidden_to_tray: false,
         allow_close: false,
     }
 }
@@ -558,7 +579,11 @@ impl eframe::App for ReplayoApp {
         if let Some(editor) = self.filmcraft.opened() {
             editor.embedded_logic(ctx);
         }
-        self.filmcraft.rest_when_away(self.tab == AppTab::Editor);
+        self.filmcraft.rest_when_away(self.tab == AppTab::Editor && !self.hidden_to_tray);
+        self.poll_tray_actions(ctx);
+        if self.hidden_to_tray && ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.hidden_to_tray = false;
+        }
         self.poll_startup_scan();
         self.process_capture_events();
         self.process_update_state(ctx);
@@ -600,9 +625,13 @@ impl eframe::App for ReplayoApp {
                 self.render_toast(ui);
                 match self.tab {
                     AppTab::Dashboard => {
-                        if let Some(act) =
-                            show_dashboard(ui, &mut self.dashboard_state, &self.library, &status)
-                        {
+                        if let Some(act) = show_dashboard(
+                            ui,
+                            &mut self.dashboard_state,
+                            &mut self.previews,
+                            &self.library,
+                            &status,
+                        ) {
                             self.handle_dashboard_action(act);
                         }
                     }
@@ -661,22 +690,36 @@ impl ReplayoApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    fn poll_tray_actions(&mut self, ctx: &egui::Context) {
+        for action in self.tray.poll_actions() {
+            match action {
+                TrayAction::Show => {
+                    self.hidden_to_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::SaveClip => self.capture.trigger_save_clip(),
+                TrayAction::ToggleRecording => self.capture.toggle_recording(),
+                TrayAction::Quit => self.request_exit(ctx),
+            }
+        }
+    }
+
     fn handle_close_request(&mut self, ctx: &egui::Context) -> bool {
-        let (close_requested, already_minimized) = ctx.input(|i| {
-            let vp = i.viewport();
-            (vp.close_requested(), vp.minimized == Some(true))
-        });
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
         if !close_requested {
             return false;
         }
-        if should_minimize_on_close(
-            self.settings.minimize_to_taskbar,
+        if should_minimize_to_tray(
+            self.settings.minimize_to_tray,
             self.allow_close,
-            already_minimized,
+            self.hidden_to_tray,
         ) {
-            log::info!("Closing the window minimized Replayo to the taskbar");
+            log::info!("Closing the window hid Replayo to the system tray");
+            self.hidden_to_tray = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             true
         } else {
             false
@@ -745,25 +788,40 @@ impl ReplayoApp {
                 is_error: true,
             });
         }
-        if self.clip_to_edit.is_some() {
+        if matches!(self.pending_editor, Some(PendingEditor::OpenSingleClip(_))) {
             self.filmcraft.watch_clip_start();
         }
         let Some(editor) = self.filmcraft.opened() else {
             return;
         };
-        if let Some(clip) = self.clip_to_edit.take()
-            && let Err(err) = load_clip_into_filmcraft(editor, &mut self.editor_state, clip)
-        {
-            self.tab = AppTab::Dashboard;
-            self.show_toast(ToastNotice {
-                message: format!("Could not open clip in the Video Editor: {err}"),
-                clip_to_open: None,
-                expires_at: Instant::now() + Duration::from_secs(7),
-                is_error: true,
-            });
-            return;
+        if let Some(pending) = self.pending_editor.take() {
+            let res = match pending {
+                PendingEditor::OpenSingleClip(clip) => {
+                    load_clip_into_filmcraft(editor, &mut self.editor_state, *clip)
+                }
+                PendingEditor::OpenMultiClip => {
+                    open_multiclip_in_filmcraft(editor, &mut self.editor_state)
+                }
+            };
+            if let Err(err) = res {
+                self.tab = AppTab::Dashboard;
+                self.show_toast(ToastNotice {
+                    message: format!("Could not open Video Editor: {err}"),
+                    clip_to_open: None,
+                    expires_at: Instant::now() + Duration::from_secs(7),
+                    is_error: true,
+                });
+                return;
+            }
         }
-        if let Some(act) = show_editor_view(ui, frame, editor, &mut self.editor_state) {
+        if let Some(act) = show_editor_view(
+            ui,
+            frame,
+            editor,
+            &mut self.editor_state,
+            &self.library,
+            &mut self.previews,
+        ) {
             self.handle_editor_action(act);
         }
     }
@@ -773,7 +831,7 @@ impl ReplayoApp {
             match ev {
                 CaptureEvent::ClipSaved(entry) => {
                     self.library.clips.insert(0, entry.clone());
-                    self.dashboard_state.invalidate_clip(&entry.id);
+                    self.previews.forget(&entry.id);
                     let secs = (entry.duration_ms as f32) / 1000.0;
                     if self.settings.capture.open_editor_after_clip {
                         self.open_clip_in_editor(entry);
@@ -792,7 +850,7 @@ impl ReplayoApp {
                 }
                 CaptureEvent::RecordingSaved(entry) => {
                     self.library.clips.insert(0, entry.clone());
-                    self.dashboard_state.invalidate_clip(&entry.id);
+                    self.previews.forget(&entry.id);
                     let secs = (entry.duration_ms as f32) / 1000.0;
                     self.show_toast(ToastNotice {
                         message: format!(
@@ -956,9 +1014,13 @@ impl ReplayoApp {
             })
             .corner_radius(CornerRadius::same(8));
             if ui.add(btn).clicked() {
-                self.tab = tab;
-                if tab == AppTab::Studio {
-                    self.studio_state.visible_windows = self.capture.list_windows();
+                if tab == AppTab::Editor {
+                    self.open_multiclip_editor();
+                } else {
+                    self.tab = tab;
+                    if tab == AppTab::Studio {
+                        self.studio_state.visible_windows = self.capture.list_windows();
+                    }
                 }
             }
             ui.add_space(4.0);
@@ -974,7 +1036,7 @@ impl ReplayoApp {
     ) {
         let pal = palette(ui.ctx());
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            if self.settings.minimize_to_taskbar {
+            if self.settings.minimize_to_tray {
                 let quit_btn = Button::new(
                     RichText::new("Quit Replayo")
                         .size(11.5)
@@ -986,7 +1048,7 @@ impl ReplayoApp {
                 .corner_radius(CornerRadius::same(7));
                 if ui
                     .add(quit_btn)
-                    .on_hover_text("Close Replayo completely instead of minimizing to the taskbar")
+                    .on_hover_text("Close Replayo completely instead of minimizing to the system tray")
                     .clicked()
                 {
                     self.request_exit(ui.ctx());
@@ -1147,8 +1209,58 @@ impl ReplayoApp {
     }
 
     fn open_clip_in_editor(&mut self, clip: ClipEntry) {
-        self.clip_to_edit = Some(clip);
+        self.pending_editor = Some(PendingEditor::OpenSingleClip(Box::new(clip)));
         self.tab = AppTab::Editor;
+    }
+
+    fn open_multiclip_editor(&mut self) {
+        if matches!(self.editor_state.mode, EditorMode::MultiClip)
+            && self.editor_state.multiclip_initialized
+        {
+            self.tab = AppTab::Editor;
+            return;
+        }
+        if matches!(self.editor_state.mode, EditorMode::SingleClip(_))
+            && self.filmcraft.has_unsaved_changes()
+        {
+            let answer = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Unsaved Clip Edits")
+                .set_description(
+                    "Your current clip edit has unsaved changes. Save before opening the Multi-Clip Video Editor?",
+                )
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .show();
+            match answer {
+                rfd::MessageDialogResult::Yes => self.save_filmcraft_project(),
+                rfd::MessageDialogResult::No => {}
+                _ => return,
+            }
+        }
+        self.pending_editor = Some(PendingEditor::OpenMultiClip);
+        self.tab = AppTab::Editor;
+    }
+
+    fn save_filmcraft_project(&mut self) {
+        let Some(editor) = self.filmcraft.opened() else {
+            return;
+        };
+        let res = editor.session.execute("file.save", json!({}));
+        if let Err(err) = &res {
+            log::info!("The project has no file to save to yet ({err})");
+            let projects_dir = self.settings.projects_root();
+            let _ = std::fs::create_dir_all(&projects_dir);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_directory(&projects_dir)
+                .add_filter("Video Editor Project", &["fcproj"])
+                .set_file_name("replayo-edit.fcproj")
+                .save_file()
+            {
+                log::info!("Saving the project to {}", path.display());
+                let saved = editor.session.execute("file.saveAs", json!({ "path": path }));
+                log_failure("The project was not saved", saved);
+            }
+        }
     }
 
     fn handle_dashboard_action(&mut self, action: DashboardAction) {
@@ -1169,7 +1281,7 @@ impl ReplayoApp {
                 match self.library.delete_clip(&id) {
                     Ok(()) => {
                         log::info!("Deleted {id}");
-                        self.dashboard_state.invalidate_clip(&id);
+                        self.previews.forget(&id);
                     }
                     Err(err) => log::error!("{id} was not deleted: {err}"),
                 }
@@ -1203,30 +1315,36 @@ impl ReplayoApp {
         match action {
             EditorAction::BackToClips => self.tab = AppTab::Dashboard,
             EditorAction::ReloadCurrentClip => {
-                if let Some(clip) = self.editor_state.active_clip.clone() {
+                if let Some(clip) = self.editor_state.active_single_clip().cloned() {
                     self.open_clip_in_editor(clip);
                 }
             }
-            EditorAction::SaveFilmcraftProject => {
+            EditorAction::SaveFilmcraftProject => self.save_filmcraft_project(),
+            EditorAction::NewMontage => {
+                self.pending_editor = Some(PendingEditor::OpenMultiClip);
+            }
+            EditorAction::AddClipToMontage(clip) => {
                 let Some(editor) = self.filmcraft.opened() else {
                     return;
                 };
-                let res = editor.session.execute("file.save", json!({}));
-                if let Err(err) = &res {
-                    log::info!("The project has no file to save to yet ({err})");
-                    let projects_dir = self.settings.projects_root();
-                    let _ = std::fs::create_dir_all(&projects_dir);
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_directory(&projects_dir)
-                        .add_filter("Video Editor Project", &["fcproj"])
-                        .set_file_name("replayo-edit.fcproj")
-                        .save_file()
-                    {
-                        log::info!("Saving the project to {}", path.display());
-                        let saved = editor
-                            .session
-                            .execute("file.saveAs", json!({ "path": path }));
-                        log_failure("The project was not saved", saved);
+                match append_clip_to_multiclip_session(&mut editor.session, &clip) {
+                    Ok(()) => {
+                        editor.sync_after_replayo_open();
+                        self.editor_state.added_clips_count += 1;
+                        let note = if clip.fcproj_path.exists() {
+                            format!("Added \"{}\" with saved edits to timeline", clip.title)
+                        } else {
+                            format!("Added \"{}\" to timeline", clip.title)
+                        };
+                        self.show_toast(ToastNotice {
+                            message: note,
+                            clip_to_open: None,
+                            expires_at: Instant::now() + Duration::from_secs(4),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        self.show_error(format!("Could not add \"{}\": {err}", clip.title));
                     }
                 }
             }
@@ -1329,12 +1447,12 @@ impl ReplayoApp {
     }
 }
 
-fn should_minimize_on_close(
-    minimize_to_taskbar: bool,
+fn should_minimize_to_tray(
+    minimize_to_tray: bool,
     allow_close: bool,
-    already_minimized: bool,
+    already_hidden: bool,
 ) -> bool {
-    minimize_to_taskbar && !allow_close && !already_minimized
+    minimize_to_tray && !allow_close && !already_hidden
 }
 
 fn log_failure<T, E: std::fmt::Display>(what: &str, result: Result<T, E>) {
@@ -1414,13 +1532,13 @@ fn _unused_align_anchor() -> Align2 {
 
 #[cfg(test)]
 mod tests {
-    use super::should_minimize_on_close;
+    use super::should_minimize_to_tray;
 
     #[test]
-    fn minimizes_only_when_enabled_visible_and_not_forced_to_close() {
-        assert!(!should_minimize_on_close(false, false, false));
-        assert!(should_minimize_on_close(true, false, false));
-        assert!(!should_minimize_on_close(true, true, false));
-        assert!(!should_minimize_on_close(true, false, true));
+    fn hides_to_tray_only_when_enabled_visible_and_not_forced_to_close() {
+        assert!(!should_minimize_to_tray(false, false, false));
+        assert!(should_minimize_to_tray(true, false, false));
+        assert!(!should_minimize_to_tray(true, true, false));
+        assert!(!should_minimize_to_tray(true, false, true));
     }
 }

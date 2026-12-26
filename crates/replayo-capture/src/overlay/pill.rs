@@ -8,11 +8,14 @@ use super::draw::{
 };
 
 // Sizes at 100% display scaling.
-const HEIGHT: f32 = 44.0;
+const SINGLE_HEIGHT: f32 = 44.0;
+const DOUBLE_HEIGHT: f32 = 54.0;
 const ICON_RADIUS: f32 = 11.0;
 const TEXT_SIZE: f32 = 15.0;
+const SUBTEXT_SIZE: f32 = 11.5;
 const TEXT_LEFT: f32 = 42.0;
 const TEXT_RIGHT: f32 = 20.0;
+const MAX_GAME_NAME_CHARS: usize = 32;
 /// Room for the shadow and the slide on every side.
 const MARGIN: f32 = 20.0;
 const SLIDE: f32 = 14.0;
@@ -24,10 +27,10 @@ const CHECK: (f32, f32) = (0.24, 0.52);
 const HOLD_UNTIL: f32 = 3.0;
 const LEAVE: f32 = 0.30;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// A clip of this many seconds was recorded.
-    Clip(u32),
+    /// A clip of this many seconds was recorded for `game_name`.
+    Clip { seconds: u32, game_name: String },
     /// There was nothing to make a clip of.
     NothingToSave,
     /// The clip could not be written.
@@ -35,24 +38,44 @@ pub enum Notice {
 }
 
 impl Notice {
-    fn text(self) -> String {
+    fn text(&self) -> String {
         match self {
-            Self::Clip(1) => "Last second recorded".to_owned(),
-            Self::Clip(secs) if secs >= 60 && secs % 60 == 0 => match secs / 60 {
+            Self::Clip { seconds: 1, .. } => "Last second recorded".to_owned(),
+            Self::Clip { seconds, .. } if *seconds >= 60 && *seconds % 60 == 0 => match seconds / 60 {
                 1 => "Last minute recorded".to_owned(),
                 minutes => format!("Last {minutes} minutes recorded"),
             },
-            Self::Clip(secs) => format!("Last {secs} seconds recorded"),
+            Self::Clip { seconds, .. } => format!("Last {seconds} seconds recorded"),
             Self::NothingToSave => "Nothing recorded yet".to_owned(),
             Self::Failed => "Clip could not be saved".to_owned(),
         }
     }
+
+    fn game_subtitle(&self) -> Option<String> {
+        match self {
+            Self::Clip { game_name, .. } => {
+                let trimmed = game_name.trim();
+                (!trimmed.is_empty()).then(|| truncate_game_name(trimmed, MAX_GAME_NAME_CHARS))
+            }
+            Self::NothingToSave | Self::Failed => None,
+        }
+    }
+}
+
+fn truncate_game_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_owned();
+    }
+    let prefix: String = name.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{}...", prefix.trim_end())
 }
 
 /// A notice ready to be drawn at one display scale.
 pub struct Pill {
     scale: f32,
+    height: f32,
     text: Path,
+    subtitle: Option<Path>,
     /// Width when fully open, without margins.
     open_width: f32,
     is_clip: bool,
@@ -62,20 +85,34 @@ impl Pill {
     pub const DURATION: f32 = HOLD_UNTIL + LEAVE;
 
     pub fn new(notice: Notice, scale: f32) -> Option<Self> {
-        let baseline = (HEIGHT + TEXT_SIZE * CAP_HEIGHT) / 2.0;
-        let (text, text_width) = text_outline(&notice.text(), TEXT_SIZE, 0.0, baseline)?;
+        let subtitle_text = notice.game_subtitle();
+        let (height, main_baseline, subtitle, sub_width) = match subtitle_text {
+            Some(ref game) => {
+                let main_base = 24.0;
+                let sub_base = 40.5;
+                let (sub_path, sub_w) = text_outline(game, SUBTEXT_SIZE, 0.0, sub_base)?;
+                (DOUBLE_HEIGHT, main_base, Some(sub_path), sub_w)
+            }
+            None => {
+                let base = (SINGLE_HEIGHT + TEXT_SIZE * CAP_HEIGHT) / 2.0;
+                (SINGLE_HEIGHT, base, None, 0.0)
+            }
+        };
+        let (text, text_width) = text_outline(&notice.text(), TEXT_SIZE, 0.0, main_baseline)?;
         Some(Self {
             scale,
+            height,
             text,
-            open_width: TEXT_LEFT + text_width + TEXT_RIGHT,
-            is_clip: matches!(notice, Notice::Clip(_)),
+            subtitle,
+            open_width: TEXT_LEFT + text_width.max(sub_width) + TEXT_RIGHT,
+            is_clip: matches!(notice, Notice::Clip { .. }),
         })
     }
 
     /// Size of the picture in pixels.
     pub fn size(&self) -> (u32, u32) {
         let px = |v: f32| ((v + 2.0 * MARGIN) * self.scale).ceil() as u32;
-        (px(self.open_width), px(HEIGHT))
+        (px(self.open_width), px(self.height))
     }
 
     /// Whether the picture differs from one moment to the next.
@@ -94,7 +131,7 @@ impl Pill {
             return Some(picture);
         }
         let open = ease_in_out((t - EXPAND.0) / (EXPAND.1 - EXPAND.0));
-        let width = HEIGHT + (self.open_width - HEIGHT) * open;
+        let width = self.height + (self.open_width - self.height) * open;
         // It grows towards the left from its right end, and comes from and leaves to the top.
         let left = MARGIN + self.open_width - width;
         let top = MARGIN - SLIDE * (1.0 - arrive + leave);
@@ -102,14 +139,14 @@ impl Pill {
 
         for i in 1..=6 {
             let grow = i as f32 * 1.6;
-            let height = HEIGHT + 2.0 * grow;
+            let height = self.height + 2.0 * grow;
             let shape =
                 rounded(-grow, 2.0 - grow, width + 2.0 * grow, height, height / 2.0)?;
             fill(&mut picture, &shape, [0, 0, 0], 0.055 * alpha, place);
         }
-        let shape = rounded(0.0, 0.0, width, HEIGHT, HEIGHT / 2.0)?;
+        let shape = rounded(0.0, 0.0, width, self.height, self.height / 2.0)?;
         fill(&mut picture, &shape, [20, 20, 22], 0.95 * alpha, place);
-        let rim = rounded(0.5, 0.5, width - 1.0, HEIGHT - 1.0, (HEIGHT - 1.0) / 2.0)?;
+        let rim = rounded(0.5, 0.5, width - 1.0, self.height - 1.0, (self.height - 1.0) / 2.0)?;
         stroke(&mut picture, &rim, [255, 255, 255], 0.14 * alpha, 1.0, place);
 
         self.draw_icon(&mut picture, t, alpha, place)?;
@@ -121,14 +158,19 @@ impl Pill {
         inside.fill_path(&shape, FillRule::Winding, true, place);
         let color = paint([245, 245, 247], text_alpha);
         picture.fill_path(&self.text, &color, FillRule::Winding, slide_in, Some(&inside));
+        if let Some(subtitle) = &self.subtitle {
+            let sub_color = paint([170, 174, 182], text_alpha);
+            picture.fill_path(subtitle, &sub_color, FillRule::Winding, slide_in, Some(&inside));
+        }
         Some(picture)
     }
 
     fn draw_icon(&self, picture: &mut Pixmap, t: f32, alpha: f32, place: Transform) -> Option<()> {
-        let center = HEIGHT / 2.0;
+        let cx = self.height / 2.0;
+        let cy = self.height / 2.0;
         let color = if self.is_clip { [34, 197, 94] } else { [239, 68, 68] };
         let pop = back_out(t / (POP * 1.6));
-        let circle = PathBuilder::from_circle(center, center, (ICON_RADIUS * pop).max(0.1))?;
+        let circle = PathBuilder::from_circle(cx, cy, (ICON_RADIUS * pop).max(0.1))?;
         fill(picture, &circle, color, alpha, place);
 
         let drawn = ease_out((t - CHECK.0) / (CHECK.1 - CHECK.0));
@@ -139,11 +181,11 @@ impl Pill {
         if self.is_clip {
             // A check mark that is drawn from its left end.
             let points = [(-4.6, 0.3), (-1.4, 3.5), (4.8, -3.2)];
-            polyline(&mut mark, &points.map(|(x, y)| (center + x, center + y)), drawn);
+            polyline(&mut mark, &points.map(|(x, y)| (cx + x, cy + y)), drawn);
         } else {
-            polyline(&mut mark, &[(center, center - 5.0), (center, center + 1.4)], drawn);
-            mark.move_to(center, center + 5.0);
-            mark.line_to(center, center + 5.05);
+            polyline(&mut mark, &[(cx, cy - 5.0), (cx, cy + 1.4)], drawn);
+            mark.move_to(cx, cy + 5.0);
+            mark.line_to(cx, cy + 5.05);
         }
         stroke(picture, &mark.finish()?, [255, 255, 255], alpha, 2.3, place);
         Some(())
@@ -173,19 +215,40 @@ fn polyline(path: &mut PathBuilder, points: &[(f32, f32)], share: f32) {
 mod tests {
     use super::*;
 
+    fn clip(seconds: u32, game: &str) -> Notice {
+        Notice::Clip {
+            seconds,
+            game_name: game.to_owned(),
+        }
+    }
+
     #[test]
-    fn says_how_much_was_recorded() {
-        assert_eq!(Notice::Clip(30).text(), "Last 30 seconds recorded");
-        assert_eq!(Notice::Clip(1).text(), "Last second recorded");
-        assert_eq!(Notice::Clip(60).text(), "Last minute recorded");
-        assert_eq!(Notice::Clip(90).text(), "Last 90 seconds recorded");
-        assert_eq!(Notice::Clip(180).text(), "Last 3 minutes recorded");
+    fn says_how_much_was_recorded_and_game_name() {
+        assert_eq!(clip(30, "VALORANT").text(), "Last 30 seconds recorded");
+        assert_eq!(clip(30, "VALORANT").game_subtitle().as_deref(), Some("VALORANT"));
+        assert_eq!(clip(1, "Minecraft").text(), "Last second recorded");
+        assert_eq!(clip(60, "CS2").text(), "Last minute recorded");
+        assert_eq!(clip(90, "CS2").text(), "Last 90 seconds recorded");
+        assert_eq!(clip(180, "CS2").text(), "Last 3 minutes recorded");
+        assert_eq!(clip(30, "   ").game_subtitle(), None);
+        assert_eq!(Notice::NothingToSave.game_subtitle(), None);
+    }
+
+    #[test]
+    fn truncates_long_game_names_and_handles_special_chars() {
+        let long = clip(30, "A Very Long Game Title That Exceeds The Pill Width Limit");
+        let sub = long.game_subtitle().unwrap();
+        assert!(sub.ends_with("..."));
+        assert!(sub.chars().count() <= MAX_GAME_NAME_CHARS);
+        let pill = Pill::new(clip(30, "Game™ ® 🎮"), 1.0).unwrap();
+        assert!(pill.subtitle.is_some());
+        assert!(pill.draw(1.0).is_some());
     }
 
     #[test]
     fn appears_stays_and_leaves_nothing_behind() {
         for scale in [1.0, 1.5, 2.0] {
-            let pill = Pill::new(Notice::Clip(30), scale).unwrap();
+            let pill = Pill::new(clip(30, "VALORANT"), scale).unwrap();
             let ink = |t: f32| -> u64 {
                 pill.draw(t).unwrap().pixels().iter().map(|p| u64::from(p.alpha())).sum()
             };
@@ -211,7 +274,10 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, notice) in [("clip", Notice::Clip(30)), ("empty", Notice::NothingToSave)] {
+        for (name, notice) in [
+            ("clip", clip(30, "VALORANT")),
+            ("empty", Notice::NothingToSave),
+        ] {
             let pill = Pill::new(notice, 2.0).unwrap();
             for ms in [80, 180, 280, 360, 450, 1000, 3150] {
                 let picture = pill.draw(ms as f32 / 1000.0).unwrap();

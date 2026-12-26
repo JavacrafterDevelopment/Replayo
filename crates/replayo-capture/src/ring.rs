@@ -158,6 +158,12 @@ impl ReplayRingBuffer {
         self.stills.clear();
     }
 
+    /// Forgets both buffered video and audio (used when switching from desktop to a detected game).
+    pub fn clear_all(&mut self) {
+        self.clear_video();
+        self.audio = Default::default();
+    }
+
     pub fn set_sps_pps(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
         if !sps.is_empty() {
             self.sps = sps;

@@ -190,10 +190,10 @@ fn show_general_for(
             );
         }
         dirty |= g.switch(
-            "Minimize to taskbar when pressing X",
-            "Keeps Replayo running in the taskbar so instant replay and hotkeys stay active. \
-             Use Quit Replayo in the sidebar or close from the taskbar to exit.",
-            &mut settings.minimize_to_taskbar,
+            "Minimize to system tray when pressing X",
+            "Hides Replayo from the taskbar and keeps it running in the system tray (the ^ arrow) \
+             so instant replay and hotkeys stay active. Click the tray icon to reopen or use Quit Replayo.",
+            &mut settings.minimize_to_tray,
         );
     });
     show_folders(ui, settings, action);
