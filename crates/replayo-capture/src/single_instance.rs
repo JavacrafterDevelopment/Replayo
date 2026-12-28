@@ -585,18 +585,23 @@ mod tests {
 
         let control = InstanceControl::new();
         let listener = start_listener(show, quit, busy, control.clone()).expect("ipc listener");
+        let wait_for_quit = || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) {
+                if control.poll_commands().contains(&InstanceCommand::Quit) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+
         assert_eq!(request_quit_named(quit, busy), QuitSignal::Asked);
+        assert!(wait_for_quit(), "listener should deliver the first Quit command");
 
         control.set_busy(true);
         assert_eq!(request_quit_named(quit, busy), QuitSignal::Busy);
-
-        let started = Instant::now();
-        let mut received = Vec::new();
-        while received.len() < 2 && started.elapsed() < Duration::from_secs(2) {
-            received.extend(control.poll_commands());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(received, vec![InstanceCommand::Quit, InstanceCommand::Quit]);
+        assert!(wait_for_quit(), "listener should deliver the second Quit command");
 
         drop(listener);
         assert_eq!(request_quit_named(quit, busy), QuitSignal::NotRunning);
