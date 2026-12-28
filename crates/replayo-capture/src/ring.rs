@@ -447,6 +447,7 @@ impl ReplaySnapshot {
             fcproj_path,
             stems: stem_infos,
             size_bytes,
+            has_saved_project: false,
         };
         entry.save_metadata()?;
         Ok(entry)
@@ -746,6 +747,7 @@ impl PlainRecordingSession {
             fcproj_path,
             stems: stem_infos,
             size_bytes,
+            has_saved_project: false,
         };
         entry.save_metadata()?;
         match self.write_error {

@@ -272,6 +272,10 @@ impl CaptureController {
         list_input_devices()
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.shared.lock().is_ok_and(|st| st.recording.is_some())
+    }
+
     pub fn status(&self) -> CaptureStatus {
         let buf_secs = self
             .ring

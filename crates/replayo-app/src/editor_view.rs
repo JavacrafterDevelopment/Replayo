@@ -394,7 +394,7 @@ fn draw_thumb_badges(ui: &Ui, thumb: Rect, clip: &ClipEntry) {
     painter.rect_filled(dur_rect, 5.0, ON_THUMB);
     painter.galley(dur_rect.center() - dur_galley.size() * 0.5, dur_galley, Color32::WHITE);
 
-    if clip.fcproj_path.exists() {
+    if clip.has_saved_project {
         let tag = painter.layout_no_wrap("Edited".to_owned(), semibold(ui.ctx(), 10.5), Color32::WHITE);
         let tag_rect = Align2::LEFT_TOP.anchor_size(
             thumb.left_top() + Vec2::splat(6.0),
