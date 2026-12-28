@@ -672,19 +672,36 @@ fn new_files(staging: &Path, app_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, 
         let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
         entries.map(|e| e.map(|e| e.path()).map_err(|e| format!("read staging: {e}"))).collect()
     };
-    let mut from = list(staging)?;
-    let extra = staging.join(INSTALLED_ONLY_DIR);
-    if is_msi_install_in_dir(app_dir) && extra.is_dir() {
-        from.extend(list(&extra)?);
-    }
-    Ok(from
+    let is_msi = is_msi_install_in_dir(app_dir);
+    let is_launcher = !is_msi && app_dir.join("launcher-manifest.json").exists();
+    let mut out: Vec<(PathBuf, PathBuf)> = list(staging)?
         .into_iter()
         .filter(|path| path.is_file())
         .filter_map(|path| {
             let name = path.file_name()?.to_owned();
-            (name != "launcher-manifest.json").then(|| (path, app_dir.join(name)))
+            if name == "launcher-manifest.json" && !is_launcher {
+                return None;
+            }
+            Some((path, app_dir.join(name)))
         })
-        .collect())
+        .collect();
+    let extra = staging.join(INSTALLED_ONLY_DIR);
+    if extra.is_dir() {
+        let dst_dir = if is_msi {
+            Some(app_dir.to_path_buf())
+        } else if is_launcher && app_dir.join(INSTALLED_ONLY_DIR).is_dir() {
+            Some(app_dir.join(INSTALLED_ONLY_DIR))
+        } else {
+            None
+        };
+        if let Some(dst_dir) = dst_dir {
+            out.extend(list(&extra)?.into_iter().filter(|p| p.is_file()).filter_map(|p| {
+                let name = p.file_name()?.to_owned();
+                Some((p, dst_dir.join(name)))
+            }));
+        }
+    }
+    Ok(out)
 }
 
 fn replaced_name(path: &Path) -> PathBuf {
@@ -732,9 +749,20 @@ pub fn cleanup_after_update() {
     {
         // Versions up to 0.3.2 named it this way.
         let _ = fs::remove_file(exe.with_extension("exe.old"));
-        for name in ["Replayo.exe", UNINSTALLER_EXE_NAME, "LICENSE-MIT", "LICENSE-APACHE", "ATTRIBUTION.md", "NOTICE"] {
+        for name in [
+            "Replayo.exe",
+            UNINSTALLER_EXE_NAME,
+            "launcher-manifest.json",
+            "LICENSE-MIT",
+            "LICENSE-APACHE",
+            "ATTRIBUTION.md",
+            "NOTICE",
+        ] {
             let _ = fs::remove_file(replaced_name(&dir.join(name)));
         }
+        let _ = fs::remove_file(replaced_name(
+            &dir.join(INSTALLED_ONLY_DIR).join(UNINSTALLER_EXE_NAME),
+        ));
         let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
     }
     let _ = fs::remove_dir_all(app_data_dir().join("updater"));
@@ -880,6 +908,26 @@ mod tests {
         replace_files(&update, &app).unwrap();
         assert!(!app.join("Replayo-Uninstaller.exe").exists());
         assert!(!app.join("installed").exists());
+        let _ = (fs::remove_dir_all(update), fs::remove_dir_all(app));
+    }
+
+    #[test]
+    fn a_launcher_portable_copy_updates_manifest_and_nested_uninstaller() {
+        let update = folder("upd_l", &UPDATE);
+        let app = folder("app_l", &[
+            ("Replayo.exe", "old"),
+            ("NOTICE", "old"),
+            ("launcher-manifest.json", "{\"version\":\"0.3.6\"}"),
+            ("installed/Replayo-Uninstaller.exe", "old"),
+        ]);
+        replace_files(&update, &app).unwrap();
+        let read = |name: &str| fs::read_to_string(app.join(name)).ok();
+        assert_eq!(read("Replayo.exe").as_deref(), Some("new"));
+        assert_eq!(read("NOTICE").as_deref(), Some("new"));
+        assert_eq!(read("launcher-manifest.json").as_deref(), Some("{}"));
+        assert_eq!(read("installed/Replayo-Uninstaller.exe").as_deref(), Some("new"));
+        assert!(!app.join("Replayo-Uninstaller.exe").exists());
+        assert!(!replayo_core::settings::is_msi_install_in_dir(&app));
         let _ = (fs::remove_dir_all(update), fs::remove_dir_all(app));
     }
 

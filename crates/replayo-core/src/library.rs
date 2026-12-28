@@ -91,6 +91,9 @@ pub struct ClipEntry {
     /// Size of the video file, read from disk when the clip is listed.
     #[serde(skip)]
     pub size_bytes: u64,
+    /// Whether `fcproj_path` existed on disk when scanned or saved, avoiding per-frame stat calls.
+    #[serde(skip)]
+    pub has_saved_project: bool,
 }
 
 impl Default for ClipEntry {
@@ -113,6 +116,7 @@ impl Default for ClipEntry {
             fcproj_path: PathBuf::new(),
             stems: Vec::new(),
             size_bytes: 0,
+            has_saved_project: false,
         }
     }
 }
@@ -381,6 +385,7 @@ fn load_bundle_dir(dir: &Path) -> Option<ClipEntry> {
         }
         if clip.video_path.exists() {
             clip.size_bytes = file_size(&clip.video_path);
+            clip.has_saved_project = clip.fcproj_path.exists();
             return Some(clip);
         }
     }
@@ -403,6 +408,7 @@ fn adopt_standalone_video(path: &Path) -> Option<ClipEntry> {
     let dt: DateTime<Utc> = modified.into();
     let filmstrip_path = parent.join(format!(".{stem_name}.filmstrip.bin"));
     let fcproj_path = parent.join(format!("{stem_name}.fcproj"));
+    let has_saved_project = fcproj_path.exists();
     Some(ClipEntry {
         id: format!("file:{stem_name}"),
         title: stem_name,
@@ -421,6 +427,7 @@ fn adopt_standalone_video(path: &Path) -> Option<ClipEntry> {
         fcproj_path,
         stems: Vec::new(),
         size_bytes: metadata.len(),
+        has_saved_project,
     })
 }
 

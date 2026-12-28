@@ -624,6 +624,7 @@ mod tests {
                 AudioStemInfo { kind: AudioStemKind::Microphone, track_name: "Microphone".into(), path: mic_wav, has_audio: true },
             ],
             size_bytes: 0,
+            has_saved_project: false,
         }
     }
 

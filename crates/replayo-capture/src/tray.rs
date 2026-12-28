@@ -50,8 +50,8 @@ mod win {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -62,12 +62,12 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW,
-        MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION,
+        LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW,
+        TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE,
+        WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WNDCLASSW,
     };
     use windows::core::{PCWSTR, w};
 
@@ -84,23 +84,28 @@ mod win {
         actions: Arc<Mutex<VecDeque<TrayAction>>>,
         wake: Arc<dyn Fn() + Send + Sync>,
         taskbar_created_msg: u32,
-        icon: AtomicIsize,
+        icon: isize,
     }
 
-    static TRAY_SHARED: OnceLock<TrayShared> = OnceLock::new();
+    static TRAY_SHARED: Mutex<Option<TrayShared>> = Mutex::new(None);
 
     pub struct TrayHandle {
         hwnd: Arc<AtomicIsize>,
+        stop_requested: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl Drop for TrayHandle {
         fn drop(&mut self) {
+            self.stop_requested.store(true, Ordering::SeqCst);
             let raw = self.hwnd.load(Ordering::SeqCst);
             if raw != 0 {
                 let hwnd = HWND(raw as *mut c_void);
-                // SAFETY: Posting `WM_CLOSE` asks the tray thread to remove the icon and exit its loop.
-                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                // SAFETY: `WM_CANCELMODE` dismisses any open popup menu so `WM_CLOSE` is processed promptly.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
@@ -113,37 +118,39 @@ mod win {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<TrayHandle> {
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let hwnd_for_thread = Arc::clone(&hwnd_slot);
+        let stop_for_thread = Arc::clone(&stop_requested);
         let thread = thread::Builder::new()
             .name("replayo-tray".to_owned())
-            .spawn(move || run_tray(actions, wake, hwnd_for_thread))
+            .spawn(move || run_tray(actions, wake, hwnd_for_thread, stop_for_thread))
             .map_err(|err| log::warn!("System tray thread did not start: {err}"))
             .ok()?;
         Some(TrayHandle {
             hwnd: hwnd_slot,
+            stop_requested,
             thread: Some(thread),
         })
     }
 
-    fn run_tray(
-        actions: Arc<Mutex<VecDeque<TrayAction>>>,
-        wake: Arc<dyn Fn() + Send + Sync>,
-        hwnd_slot: Arc<AtomicIsize>,
-    ) {
-        // SAFETY: Registering a standard Windows broadcast message name.
-        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        let icon = load_tray_icon();
-        let _ = TRAY_SHARED.set(TrayShared {
-            actions,
-            wake,
-            taskbar_created_msg,
-            icon: AtomicIsize::new(icon.0 as isize),
-        });
+    fn finish_tray(hwnd_slot: &AtomicIsize) {
+        hwnd_slot.store(0, Ordering::SeqCst);
+        let old_icon = TRAY_SHARED
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .map_or(0, |shared| shared.icon);
+        if old_icon != 0 {
+            // SAFETY: Icon was created by `ExtractIconExW` or `LoadIconW` (DestroyIcon safely ignores shared icons).
+            let _ = unsafe { DestroyIcon(HICON(old_icon as *mut c_void)) };
+        }
+    }
 
+    fn create_tray_window() -> Option<HWND> {
         // SAFETY: Fetching the current executable module handle.
         let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
             log::warn!("System tray could not get module handle");
-            return;
+            return None;
         };
         let class_name = w!("ReplayoTrayWindow");
         let wc = WNDCLASSW {
@@ -158,7 +165,7 @@ mod win {
         // Must be a top-level hidden window (not `HWND_MESSAGE`) so it receives `TaskbarCreated`
         // broadcasts when Windows Explorer restarts.
         // SAFETY: Standard hidden window creation with no title so single-instance ignores it.
-        let Ok(hwnd) = (unsafe {
+        match unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class_name,
@@ -173,11 +180,51 @@ mod win {
                 Some(hinstance.into()),
                 None,
             )
-        }) else {
-            log::warn!("System tray window could not be created");
+        } {
+            Ok(hwnd) => Some(hwnd),
+            Err(_) => {
+                log::warn!("System tray window could not be created");
+                None
+            }
+        }
+    }
+
+    fn run_tray(
+        actions: Arc<Mutex<VecDeque<TrayAction>>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        hwnd_slot: Arc<AtomicIsize>,
+        stop_requested: Arc<AtomicBool>,
+    ) {
+        if stop_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        // SAFETY: Registering a standard Windows broadcast message name.
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let icon = load_tray_icon();
+        if let Ok(mut slot) = TRAY_SHARED.lock() {
+            *slot = Some(TrayShared {
+                actions,
+                wake,
+                taskbar_created_msg,
+                icon: icon.0 as isize,
+            });
+        }
+
+        if stop_requested.load(Ordering::SeqCst) {
+            finish_tray(&hwnd_slot);
+            return;
+        }
+        let Some(hwnd) = create_tray_window() else {
+            finish_tray(&hwnd_slot);
             return;
         };
         hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
+        if stop_requested.load(Ordering::SeqCst) {
+            // SAFETY: `hwnd` was created on this thread and no message loop has started yet.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            finish_tray(&hwnd_slot);
+            return;
+        }
 
         add_tray_icon(hwnd, icon);
 
@@ -190,14 +237,7 @@ mod win {
                 DispatchMessageW(&msg);
             }
         }
-        hwnd_slot.store(0, Ordering::SeqCst);
-        if let Some(shared) = TRAY_SHARED.get() {
-            let old = shared.icon.swap(0, Ordering::SeqCst);
-            if old != 0 {
-                // SAFETY: Icon was created by `ExtractIconExW` or `LoadIconW` (DestroyIcon safely ignores shared icons).
-                let _ = unsafe { DestroyIcon(HICON(old as *mut c_void)) };
-            }
-        }
+        finish_tray(&hwnd_slot);
     }
 
     fn load_tray_icon() -> HICON {
@@ -248,13 +288,17 @@ mod win {
     }
 
     fn push_action(action: TrayAction) {
-        let Some(shared) = TRAY_SHARED.get() else {
+        let target = TRAY_SHARED.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .map(|shared| (Arc::clone(&shared.actions), Arc::clone(&shared.wake)))
+        });
+        let Some((actions, wake)) = target else {
             return;
         };
-        if let Ok(mut q) = shared.actions.lock() {
+        if let Ok(mut q) = actions.lock() {
             q.push_back(action);
         }
-        (shared.wake)();
+        wake();
     }
 
     fn show_context_menu(hwnd: HWND) {
@@ -324,11 +368,13 @@ mod win {
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);
         }
-        if let Some(shared) = TRAY_SHARED.get()
-            && shared.taskbar_created_msg != 0
-            && msg == shared.taskbar_created_msg
-        {
-            let icon = HICON(shared.icon.load(Ordering::SeqCst) as *mut c_void);
+        let taskbar_recreated = TRAY_SHARED.lock().ok().and_then(|slot| {
+            let shared = slot.as_ref()?;
+            (shared.taskbar_created_msg != 0 && msg == shared.taskbar_created_msg)
+                .then_some(shared.icon)
+        });
+        if let Some(icon_raw) = taskbar_recreated {
+            let icon = HICON(icon_raw as *mut c_void);
             add_tray_icon(hwnd, icon);
             return LRESULT(0);
         }

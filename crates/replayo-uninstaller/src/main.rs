@@ -55,9 +55,11 @@ mod win {
     use std::process::Command;
     use std::sync::OnceLock;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
         COLOR_WINDOW, CreateFontW, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
         FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_NORMAL, HBRUSH, HFONT,
@@ -76,8 +78,10 @@ mod win {
         RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        TerminateProcess, WaitForSingleObject,
+        EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, SetEvent, TerminateProcess,
+        WaitForSingleObject,
     };
     use windows::Win32::UI::Controls::{ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -92,7 +96,7 @@ mod win {
         WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_SYSMENU,
         WS_TABSTOP, WS_VISIBLE,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{PCWSTR, PWSTR, w};
 
     use crate::cleanup::{
         CleanupReport, REPLAYO_UPGRADE_CODE, UninstallArgs, UninstallTargets,
@@ -117,7 +121,7 @@ mod win {
 
     pub fn run(args: UninstallArgs, targets: UninstallTargets) {
         if args.cleanup_only {
-            stop_running_replayo();
+            stop_running_replayo(targets.install_dir.as_deref());
             let _ = perform_filesystem_cleanup(&targets, false, false);
             cleanup_user_registry();
             return;
@@ -271,10 +275,55 @@ mod win {
             .spawn();
     }
 
-    fn stop_running_replayo() {
+    const QUIT_EVENT_NAME: PCWSTR = w!("Local\\JavacrafterDevelopment.Replayo.Quit");
+    const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(4);
+
+    fn normalize_win_path(raw: &str) -> String {
+        raw.trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(raw.trim())
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    fn process_matches_install_dir(pid: u32, prefix: Option<&str>) -> bool {
+        let Some(prefix) = prefix else {
+            return true;
+        };
+        // SAFETY: Querying process image path with minimal read permission.
+        let Ok(proc_h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return true;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` writable UTF-16 code units; handle is closed right after.
+        let ok = unsafe {
+            let res = QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(proc_h);
+            res.is_ok()
+        };
+        if !ok {
+            return true;
+        }
+        let path = normalize_win_path(&String::from_utf16_lossy(&buf[..len as usize]));
+        path.starts_with(prefix)
+    }
+
+    fn find_replayo_pids(install_dir: Option<&Path>) -> Vec<u32> {
+        let prefix = install_dir
+            .map(|d| normalize_win_path(&d.to_string_lossy()))
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("{p}\\"));
         // SAFETY: Read-only process snapshot via ToolHelp32.
         let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-            return;
+            return Vec::new();
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -290,7 +339,9 @@ mod win {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                if name.eq_ignore_ascii_case("Replayo.exe") {
+                if name.eq_ignore_ascii_case("Replayo.exe")
+                    && process_matches_install_dir(entry.th32ProcessID, prefix.as_deref())
+                {
                     pids.push(entry.th32ProcessID);
                 }
                 // SAFETY: `entry.dwSize` stays initialized across iteration.
@@ -303,21 +354,50 @@ mod win {
         unsafe {
             let _ = CloseHandle(snap);
         }
+        pids
+    }
 
-        for pid in pids {
-            // SAFETY: Opening Replayo process for termination and waiting for clean exit.
-            let proc_res =
-                unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) };
-            if let Ok(proc_h) = proc_res {
-                // SAFETY: Valid process handle with `PROCESS_TERMINATE`.
-                let _ = unsafe { TerminateProcess(proc_h, 0) };
-                // SAFETY: Valid process handle with `PROCESS_SYNCHRONIZE`.
-                let _ = unsafe { WaitForSingleObject(proc_h, 4_000) };
-                // SAFETY: Closing owned process handle.
-                unsafe {
-                    let _ = CloseHandle(proc_h);
-                }
+    fn signal_quit_event() {
+        // SAFETY: Opening Replayo's named auto-reset quit event if it is running.
+        let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT_NAME) }) else {
+            return;
+        };
+        // SAFETY: Setting and closing the owned event handle.
+        unsafe {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
+
+    fn wait_or_terminate(pid: u32, deadline: Instant) {
+        // SAFETY: Opening Replayo process for waiting and fallback termination.
+        let Ok(proc_h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) })
+        else {
+            return;
+        };
+        let wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        // SAFETY: Valid process handle with `PROCESS_SYNCHRONIZE` and `PROCESS_TERMINATE`.
+        unsafe {
+            if WaitForSingleObject(proc_h, wait_ms) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(proc_h, 0);
+                let _ = WaitForSingleObject(proc_h, 4_000);
             }
+            let _ = CloseHandle(proc_h);
+        }
+    }
+
+    fn stop_running_replayo(install_dir: Option<&Path>) {
+        let pids = find_replayo_pids(install_dir);
+        if pids.is_empty() {
+            return;
+        }
+        signal_quit_event();
+        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+        for pid in pids {
+            wait_or_terminate(pid, deadline);
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -481,7 +561,7 @@ mod win {
     }
 
     fn run_full_uninstall(targets: &UninstallTargets, delete_clips: bool) -> CleanupReport {
-        stop_running_replayo();
+        stop_running_replayo(targets.install_dir.as_deref());
         uninstall_msi_products();
         let report = perform_filesystem_cleanup(targets, true, delete_clips);
         cleanup_all_registry();
